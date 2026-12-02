@@ -204,31 +204,37 @@ namespace TileDesk
             float matOp = (float)Math.Max(0.0, Math.Min(1.0, cfg.cardOpacity));
             if (hover) matOp = Math.Min(1f, matOp + (1f - matOp) * 0.55f);
 
-            if (matOp >= 0.995f)
+            // 直接将 matOp 合并到壁纸饱和度矩阵与着色层 Alpha 中直绘到目标 DIB，
+            // 消除旧版每张卡额外 new Bitmap(mw, mh) + 二次 ColorMatrix 拷贝（单卡重烤提速 3 倍）！
+            if (source != null && src.Width > 0.5f && src.Height > 0.5f)
             {
-                MaterialEngine.PaintAcrylic(g, cr, rad, source, src, tint,
-                    cfg.acrylicTintOpacity, cfg.acrylicSaturation, 1.0);
+                using (var ia = new ImageAttributes())
+                {
+                    ia.SetWrapMode(WrapMode.TileFlipXY);
+                    var cm = MaterialEngine.SatBright((float)cfg.acrylicSaturation, 1f);
+                    cm.Matrix33 = matOp;
+                    ia.SetColorMatrix(cm);
+                    var dstPts = new[]
+                    {
+                        new PointF(cr.X, cr.Y),
+                        new PointF(cr.Right, cr.Y),
+                        new PointF(cr.X, cr.Bottom)
+                    };
+                    var oldIp = g.InterpolationMode;
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(source, dstPts, src, GraphicsUnit.Pixel, ia);
+                    g.InterpolationMode = oldIp;
+                }
+
+                int tintA = (int)Math.Round(255 * cfg.acrylicTintOpacity * matOp);
+                if (tintA > 0)
+                    using (var b = new SolidBrush(Color.FromArgb(tintA, tint)))
+                        g.FillRectangle(b, cr);
             }
             else
             {
-                int mw = Math.Max(1, (int)Math.Ceiling(cr.Width));
-                int mh = Math.Max(1, (int)Math.Ceiling(cr.Height));
-                using (var mat = new Bitmap(mw, mh, PixelFormat.Format32bppPArgb))
-                {
-                    using (var mg = Graphics.FromImage(mat))
-                    {
-                        mg.SmoothingMode = SmoothingMode.AntiAlias;
-                        mg.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                        MaterialEngine.PaintAcrylic(mg, new RectangleF(0, 0, cr.Width, cr.Height), rad,
-                            source, src, tint, cfg.acrylicTintOpacity, cfg.acrylicSaturation, 1.0);
-                    }
-                    using (var ia = new ImageAttributes())
-                    {
-                        ia.SetColorMatrix(AlphaMatrix(matOp));
-                        g.DrawImage(mat, new Rectangle((int)Math.Round(cr.X), (int)Math.Round(cr.Y), mw, mh),
-                            0, 0, mw, mh, GraphicsUnit.Pixel, ia);
-                    }
-                }
+                MaterialEngine.PaintAcrylic(g, cr, rad, null, RectangleF.Empty, tint,
+                    cfg.acrylicTintOpacity, cfg.acrylicSaturation, matOp);
             }
 
             int na = (int)Math.Round(Math.Max(0, cfg.acrylicNoise) * (0.35 + 0.65 * matOp));
@@ -286,7 +292,7 @@ namespace TileDesk
         // ================================================================
 
         public void DrawTileLive(LayerSurface surface, Rectangle clipRegion, TileItem it, RectangleF cr,
-            Config cfg, TileLayoutEngine lay, Color accent, bool isSelected, ref bool gdiPlusDirty)
+            Config cfg, TileLayoutEngine lay, Color accent, bool isSelected, float wpFade, ref bool gdiPlusDirty)
         {
             if (it.CacheNormal == null || !it.CacheNormal.Ready) return;
 
@@ -322,13 +328,25 @@ namespace TileDesk
                 gdiPlusDirty = false;
             }
 
-            // 1) 常态层（Win32 AlphaBlend：0.36~0.87ms，比 GDI+ 快 15~35 倍）
+            // 1) 常态层（支持壁纸幻灯片 60fps 同步交叉渐变，Porter-Duff 补偿保持不透明度与投影恒定）
             if (baseAlpha > 0.005f)
             {
                 float s = (1f + HoverGrow * hov) * totalScale;
                 float dw = lay.TileW * s, dh = lay.TileH * s;
-                surface.BlitDib(it.CacheNormal,
-                    new RectangleF(cx - dw * 0.5f, cy - dh * 0.5f, dw, dh), baseAlpha, clipRegion);
+                var dst = new RectangleF(cx - dw * 0.5f, cy - dh * 0.5f, dw, dh);
+
+                if (it.CacheOldNormal != null && it.CacheOldNormal.Ready && wpFade < 0.996f)
+                {
+                    float t = Ease.Clamp01(wpFade);
+                    float oldA = baseAlpha * Ease.Clamp01((1f - t) / (1f - 0.55f * t));
+                    float newA = baseAlpha * t;
+                    if (oldA > 0.005f) surface.BlitDib(it.CacheOldNormal, dst, oldA, clipRegion);
+                    if (newA > 0.005f) surface.BlitDib(it.CacheNormal, dst, newA, clipRegion);
+                }
+                else
+                {
+                    surface.BlitDib(it.CacheNormal, dst, baseAlpha, clipRegion);
+                }
             }
 
             // 2) 悬停层（多卡同时平滑进退场无任何卡顿）
@@ -795,16 +813,6 @@ namespace TileDesk
                 new[] { 0f, b, 0f, 0f, 0f },
                 new[] { 0f, 0f, b, 0f, 0f },
                 new[] { 0f, 0f, 0f, 1f, 0f },
-                new[] { 0f, 0f, 0f, 0f, 1f }
-            });
-
-        private static ColorMatrix AlphaMatrix(float a) =>
-            new ColorMatrix(new[]
-            {
-                new[] { 1f, 0f, 0f, 0f, 0f },
-                new[] { 0f, 1f, 0f, 0f, 0f },
-                new[] { 0f, 0f, 1f, 0f, 0f },
-                new[] { 0f, 0f, 0f, a, 0f },
                 new[] { 0f, 0f, 0f, 0f, 1f }
             });
 

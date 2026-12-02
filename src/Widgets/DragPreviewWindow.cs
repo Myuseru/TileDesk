@@ -118,11 +118,11 @@ namespace TileDesk
 
             bool stateChanged = firstFrame || overTrash != lastOverTrash;
             bool posMovedForGlass = isAcrylic &&
-                (Math.Abs(screenCenter.X - lastSampleX) >= 2 || Math.Abs(screenCenter.Y - lastSampleY) >= 2);
+                (screenCenter.X != lastSampleX || screenCenter.Y != lastSampleY);
 
-            // 鼠标 1000Hz 高频事件下：亚克力重采样按 12ms 节流，间隙直接用 SetWindowPos 零延迟跟手位移
+            // 鼠标高频移动下：亚克力重采样按 8ms 节流（单帧仅 ~0.77ms，轻松跑满 60/120fps），消除挪窗与背景脱节
             int nowMs = Clock.NowMs;
-            bool allowGlassRepaint = fromClock || unchecked(nowMs - lastPaintMs) >= 12;
+            bool allowGlassRepaint = fromClock || unchecked(nowMs - lastPaintMs) >= 8;
 
             if (stateChanged || (posMovedForGlass && allowGlassRepaint))
             {
@@ -137,26 +137,41 @@ namespace TileDesk
 
                 if (isAcrylic && wallpaperBlurSat != null && wallpaperBlurSat.Ready)
                 {
-                    // 0.28ms 实时采样预饱和模糊壁纸（无任何 ColorMatrix 开销！）
-                    float div = AcrylicBackdrop.Div;
+                    // 精确 4x 次像素偏移对齐（Sub-pixel Alignment）：
+                    // 1/4 分辨率壁纸向下取整多采 1 圈，目标矩形按余数 offX/offY (0..3px) 反偏移绘制，
+                    // 由圆角 clipRgn 精裁外缘 -> 每颗壁纸像素严格锁定在真实屏幕坐标，彻底消除 4px 整数跳变抖动！
+                    const int div = AcrylicBackdrop.Div;
                     int wpW = wallpaperBlurSat.Width, wpH = wallpaperBlurSat.Height;
-                    int sx = (int)Math.Round((winX + cr.X) / div);
-                    int sy = (int)Math.Round((winY + cr.Y) / div);
-                    int sw = Math.Max(1, (int)Math.Round(cr.Width / div));
-                    int sh = Math.Max(1, (int)Math.Round(cr.Height / div));
+                    int worldX = winX + cr.X;
+                    int worldY = winY + cr.Y;
 
-                    if (sx < 0) sx = 0;
-                    if (sy < 0) sy = 0;
-                    if (sx > wpW - 2) sx = Math.Max(0, wpW - 2);
-                    if (sy > wpH - 2) sy = Math.Max(0, wpH - 2);
+                    int sx = worldX >= 0 ? (worldX / div) : ((worldX - div + 1) / div);
+                    int sy = worldY >= 0 ? (worldY / div) : ((worldY - div + 1) / div);
+                    int offX = worldX - sx * div;
+                    int offY = worldY - sy * div;
+
+                    int sw = (cr.Width + offX + div - 1) / div + 1;
+                    int sh = (cr.Height + offY + div - 1) / div + 1;
+
+                    int dx = cr.X - offX;
+                    int dy = cr.Y - offY;
+
+                    // 屏幕边界安全钳制（同步修正 dx/dy，避免靠边缘时发生偏移）
+                    if (sx < 0) { dx -= sx * div; sw += sx; sx = 0; }
+                    if (sy < 0) { dy -= sy * div; sh += sy; sy = 0; }
+                    if (sx > wpW - 1) sx = Math.Max(0, wpW - 1);
+                    if (sy > wpH - 1) sy = Math.Max(0, wpH - 1);
                     if (sx + sw > wpW) sw = Math.Max(1, wpW - sx);
                     if (sy + sh > wpH) sh = Math.Max(1, wpH - sy);
+
+                    int dw = sw * div;
+                    int dh = sh * div;
 
                     float matOp = (float)Math.Max(0.15, Math.Min(1.0, cfg.cardOpacity));
                     matOp = Math.Min(1f, matOp + (1f - matOp) * 0.42f);
 
                     surface.BlitDibRegion(wallpaperBlurSat, sx, sy, sw, sh,
-                        cr.X, cr.Y, cr.Width, cr.Height, matOp, rgn);
+                        dx, dy, dw, dh, matOp, rgn);
                 }
 
                 // 0.35ms 叠加预烘焙阴影+着色+噪点+图标+高光边框

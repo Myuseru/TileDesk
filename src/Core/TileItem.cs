@@ -28,6 +28,7 @@ namespace TileDesk
         public int CellCol = -1;
         public int CellRow = -1;
         internal DibSurface CacheNormal;
+        internal DibSurface CacheOldNormal; // 壁纸轮换平滑交叉渐变期间的临时旧壁纸缓存（渐变结束即释放）
         internal DibSurface CacheHover;
         public int CacheEpoch = -1;
         public int CacheCol = -1;
@@ -72,6 +73,7 @@ namespace TileDesk
             lock (Gdi.Lock)
             {
                 if (CacheNormal != null) { try { CacheNormal.Dispose(); } catch { } CacheNormal = null; }
+                if (CacheOldNormal != null) { try { CacheOldNormal.Dispose(); } catch { } CacheOldNormal = null; }
                 if (CacheHover != null) { try { CacheHover.Dispose(); } catch { } CacheHover = null; }
             }
             CacheEpoch = -1;

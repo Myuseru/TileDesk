@@ -123,6 +123,12 @@ namespace TileDesk
             return t < 0.5f ? 4f * t * t * t : 1f - (float)Math.Pow(-2f * t + 2f, 3) * 0.5f;
         }
 
+        public static float InOutSine(float t)
+        {
+            t = Clamp01(t);
+            return -(float)(Math.Cos(Math.PI * t) - 1.0) * 0.5f;
+        }
+
         public static float Toward(float cur, float target, float ratePerSec, float dt)
         {
             if (ratePerSec <= 0f) return target;

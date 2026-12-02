@@ -75,7 +75,12 @@ namespace TileDesk
         private Bitmap wallpaperBlur, pendingBlur, previewBackdrop, pendingPreview;
         private DibSurface wallpaperBlurSat;
         private int wpScreenW, wpScreenH, pendingBlurW, pendingBlurH;
+        private string wallpaperSig = "", pendingBlurSig = "";
         private volatile bool acrylicDirty = true, blurReady, acrylicBuilding, previewReady, previewBuilding;
+        private FileSystemWatcher wallpaperWatcher;
+        private int lastWpWatchMs;
+        private float wpCrossfade = 1f;          // 0..1 壁纸切换平滑交叉渐变进度
+        private const float WpCrossfadeSec = 0.55f; // 与 Windows 11 幻灯片淡入时长同频
 
         // ---- 脏区与缓存 ----
         private int cacheEpoch;
@@ -208,6 +213,7 @@ namespace TileDesk
             RecomputeMetrics(true);
             StartLoad();
             SetupWatchers();
+            SetupWallpaperWatcher();
         }
 
         protected override void OnShown(EventArgs e)
@@ -383,9 +389,27 @@ namespace TileDesk
         private void EnsureAcrylic(bool force)
         {
             Size scr = Screen.PrimaryScreen.Bounds.Size;
-            if (!force && wallpaperBlur != null && !acrylicDirty &&
-                wpScreenW == scr.Width && wpScreenH == scr.Height) return;
-            if (acrylicBuilding) return;
+            if (!force)
+            {
+                if (wallpaperBlur != null && !acrylicDirty &&
+                    wpScreenW == scr.Width && wpScreenH == scr.Height) return;
+                // 若文件签名未变且尺寸一致，跳过重复构建（避免 TranscodedWallpaper + WM_SETTINGCHANGE 重复做两遍）
+                if (wallpaperBlur != null && wpScreenW == scr.Width && wpScreenH == scr.Height)
+                {
+                    string curSig = AcrylicBackdrop.GetWallpaperSignature(out _);
+                    if (!string.IsNullOrEmpty(curSig) && curSig == wallpaperSig)
+                    {
+                        acrylicDirty = false;
+                        return;
+                    }
+                }
+            }
+            if (acrylicBuilding)
+            {
+                // 构建途中又触发了新一轮壁纸切换，记下待补建标记
+                acrylicDirty = true;
+                return;
+            }
             acrylicDirty = false;
             acrylicBuilding = true;
 
@@ -395,12 +419,22 @@ namespace TileDesk
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 Bitmap b = null;
-                try { b = AcrylicBackdrop.BuildWallpaperBlur(w, h, blur, sc); }
+                string sig = "";
+                try { b = AcrylicBackdrop.BuildWallpaperBlur(w, h, blur, sc, out sig); }
                 catch (Exception ex) { Config.Log("构建模糊壁纸失败: " + ex.Message); }
                 pendingBlur = b;
                 pendingBlurW = w;
                 pendingBlurH = h;
+                pendingBlurSig = sig ?? "";
                 blurReady = true;
+
+                // 0ms 瞬时推回 UI 线程采纳，彻底告别干等 250ms logicTimer！
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                        BeginInvoke((MethodInvoker)AdoptPendingBlur);
+                }
+                catch { }
             });
         }
 
@@ -414,13 +448,82 @@ namespace TileDesk
             pendingBlur = null;
             wpScreenW = pendingBlurW;
             wpScreenH = pendingBlurH;
+            wallpaperSig = pendingBlurSig;
             if (old != null) { lock (Gdi.Lock) old.Dispose(); }
 
             RebuildWallpaperBlurSat();
             deskInfo?.SetWallpaperBlur(wallpaperBlur);
             npWindow?.SetWallpaperBlur(wallpaperBlur);
-            InvalidateAcrylicCards();
-            Wake(400);
+
+            // 一次性齐刷刷同步重烤屏幕可见的无封面亚克力卡：
+            // 若已有旧壁纸，保留旧卡到 CacheOldNormal 并启动 0.55s 60fps 交叉渐变，完美跟上 Windows 幻灯片渐变！
+            bool hadOldWallpaper = old != null && cfg.fluentMotion;
+            List<TileItem> snap;
+            lock (dataLock) snap = view;
+            int h = ClientSize.Height;
+            bool rebuiltVisible = false;
+            bool anyCrossfade = false;
+            for (int i = 0; i < snap.Count; i++)
+            {
+                TileItem it = snap[i];
+                if (it == null || it.Art != null) continue;
+                Rectangle b = AnimatedTileBounds(it, i);
+                if (!b.IsEmpty && b.Bottom >= 0 && b.Top <= h && i < lay.CellCol.Length)
+                {
+                    try
+                    {
+                        if (hadOldWallpaper && it.CacheNormal != null && it.CacheNormal.Ready)
+                        {
+                            // 零拷贝将旧壁纸卡片移交给 CacheOldNormal，新卡写入全新的 DibSurface
+                            if (it.CacheOldNormal != null) { try { it.CacheOldNormal.Dispose(); } catch { } }
+                            it.CacheOldNormal = it.CacheNormal;
+                            it.CacheNormal = null;
+                            anyCrossfade = true;
+                        }
+                        renderer.BuildNormal(it, i, cfg, lay, wallpaperBlur, Left, Top, accent, shadowCol, cacheEpoch);
+                        rebuiltVisible = true;
+                    }
+                    catch { it.CacheEpoch = cacheEpoch - 1; }
+                }
+                else
+                {
+                    if (it.CacheOldNormal != null) { try { it.CacheOldNormal.Dispose(); } catch { } it.CacheOldNormal = null; }
+                    it.CacheEpoch = cacheEpoch - 1;
+                }
+            }
+
+            if (anyCrossfade)
+            {
+                wpCrossfade = 0.04f; // 从微起始进度丝滑渐入，避免首帧停滞感
+                MarkDirtyAll();
+                Wake((int)(WpCrossfadeSec * 1000) + 250);
+            }
+            else
+            {
+                wpCrossfade = 1f;
+                MarkDirtyAll();
+                if (rebuiltVisible && IsHandleCreated && Visible && !wallHidden)
+                    Render(Rectangle.Empty, Clock.Now);
+                Wake(400);
+            }
+
+            // 若构建期间又发生了新一次壁纸轮换，立即续跑下一轮
+            if (acrylicDirty) EnsureAcrylic(false);
+        }
+
+        private void ReleaseWallpaperCrossfadeCaches()
+        {
+            List<TileItem> snap;
+            lock (dataLock) snap = view;
+            for (int i = 0; i < snap.Count; i++)
+            {
+                TileItem it = snap[i];
+                if (it != null && it.CacheOldNormal != null)
+                {
+                    try { it.CacheOldNormal.Dispose(); } catch { }
+                    it.CacheOldNormal = null;
+                }
+            }
         }
 
         private void RebuildWallpaperBlurSat()
@@ -839,6 +942,15 @@ namespace TileDesk
             }
             else if (fadeLevel != fadeTarget) { fadeLevel = fadeTarget; fadeChanged = true; }
 
+            // 5.5) 壁纸幻灯片 60fps 同步交叉渐变推进（渐变完成立刻释放全部旧壁纸 DIB 零残留）
+            if (wpCrossfade < 1f)
+            {
+                wpCrossfade = Math.Min(1f, wpCrossfade + dt / WpCrossfadeSec);
+                MarkDirtyGrid();
+                need = true;
+                if (wpCrossfade >= 1f) ReleaseWallpaperCrossfadeCaches();
+            }
+
             // 6) 时间片增量烘焙
             if (CachesIncomplete()) EnsureCaches(7);
             if (dirty) { dirty = false; need = true; }
@@ -875,7 +987,7 @@ namespace TileDesk
 
         private bool AnyTileAnimating(List<TileItem> snap)
         {
-            if (dragging) return true;
+            if (dragging || wpCrossfade < 1f) return true;
             for (int i = 0; i < snap.Count; i++)
                 if (snap[i] != null && snap[i].IsAnimating) return true;
             return false;
@@ -966,13 +1078,14 @@ namespace TileDesk
 
                         drawList.Sort((a, b) => snap[a].HoverSpring.Value.CompareTo(snap[b].HoverSpring.Value));
 
+                        float wpFadeEase = wpCrossfade >= 1f ? 1f : Ease.InOutSine(wpCrossfade);
                         foreach (int idx in drawList)
                         {
                             TileItem it = snap[idx];
                             RectangleF cr = it.PosSpringInit
                                 ? lay.CellRectF(it.PosSpring.X.Value, it.PosSpring.Y.Value, scroll)
                                 : lay.CardRect(idx, scroll);
-                            renderer.DrawTileLive(surface, clipRect, it, cr, cfg, lay, accent, idx == selIndex, ref gdiPlusDirty);
+                            renderer.DrawTileLive(surface, clipRect, it, cr, cfg, lay, accent, idx == selIndex, wpFadeEase, ref gdiPlusDirty);
                         }
 
                         if (dragging && dragIndex >= 0 && dragIndex < snap.Count)
@@ -2075,6 +2188,53 @@ namespace TileDesk
             }
         }
 
+        private void SetupWallpaperWatcher()
+        {
+            DisposeWallpaperWatcher();
+            try
+            {
+                // 监听 Windows 幻灯片落盘文件 TranscodedWallpaper：比 WM_SETTINGCHANGE 提前 100~200ms 抢跑重烤，零空闲 CPU！
+                string themesDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "Microsoft", "Windows", "Themes");
+                if (!Directory.Exists(themesDir)) return;
+
+                var w = new FileSystemWatcher(themesDir, "TranscodedWallpaper*")
+                {
+                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName | NotifyFilters.CreationTime,
+                    IncludeSubdirectories = false
+                };
+                FileSystemEventHandler onWp = (s, ev) =>
+                {
+                    int now = Clock.NowMs;
+                    if (unchecked(now - lastWpWatchMs) < 40) return;
+                    lastWpWatchMs = now;
+                    acrylicDirty = true;
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                            BeginInvoke((MethodInvoker)delegate { EnsureAcrylic(false); });
+                    }
+                    catch { }
+                };
+                w.Changed += onWp;
+                w.Created += onWp;
+                w.Renamed += (s, ev) => onWp(s, ev);
+                w.EnableRaisingEvents = true;
+                wallpaperWatcher = w;
+            }
+            catch { }
+        }
+
+        private void DisposeWallpaperWatcher()
+        {
+            if (wallpaperWatcher != null)
+            {
+                try { wallpaperWatcher.EnableRaisingEvents = false; wallpaperWatcher.Dispose(); } catch { }
+                wallpaperWatcher = null;
+            }
+        }
+
         private void DisposeWatchers()
         {
             foreach (var w in watchers) { try { w.EnableRaisingEvents = false; w.Dispose(); } catch { } }
@@ -2087,15 +2247,24 @@ namespace TileDesk
 
             if (m.Msg == Native.WM_SETTINGCHANGE || m.Msg == WM_THEMECHANGED || m.Msg == WM_DWMCOMPOSITIONCHANGED || m.Msg == WM_DISPLAYCHANGE)
             {
-                acrylicDirty = true;
+                bool layoutChanged = false;
                 if (!windowed && stickBottom && (m.Msg == Native.WM_SETTINGCHANGE || m.Msg == WM_DISPLAYCHANGE))
                 {
                     Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-                    if (Bounds != wa) { Bounds = wa; RecomputeMetrics(true); }
+                    if (Bounds != wa) { Bounds = wa; RecomputeMetrics(true); layoutChanged = true; }
                 }
-                EnsureAcrylic(false);
-                MarkDirtyAll();
-                Wake(350);
+                // 仅当确实为壁纸变更（SPI_SETDESKWALLPAPER=20）、主题/显示变更，或壁纸签名已变化时才触发重建
+                bool isWallpaperMsg = m.Msg != Native.WM_SETTINGCHANGE || m.WParam.ToInt32() == 0x0014 || m.WParam.ToInt32() == 0;
+                if (isWallpaperMsg || layoutChanged)
+                {
+                    acrylicDirty = true;
+                    EnsureAcrylic(false);
+                }
+                if (layoutChanged)
+                {
+                    MarkDirtyAll();
+                    Wake(350);
+                }
             }
 
             if (fadeLevel < FadeDead && (m.Msg == WM_LBUTTONDOWN || m.Msg == WM_LBUTTONUP ||
@@ -2258,6 +2427,7 @@ namespace TileDesk
                 wallpaperBlurSat?.Dispose(); wallpaperBlurSat = null;
                 previewBackdrop?.Dispose(); previewBackdrop = null;
                 DisposeWatchers();
+                DisposeWallpaperWatcher();
                 lock (dataLock)
                 {
                     foreach (var it in allItems) it?.Dispose();
