@@ -57,8 +57,12 @@ namespace TileDesk
         private int dropIndex = -1, dropCol = -1, dropRow = -1;
         private int pendDropCol = -2, pendDropRow = -2, pendDropIndex = -2;
         private int dropDwellStart, dragFromCol = -1, dragFromRow = -1, freeSwapIndex = -1;
+        private int mergeCandidate = -1, mergeTarget = -1, mergeDwellStart, dragHoverCard = -1;
         private Rectangle lastDropOutline = Rectangle.Empty;
-        private const int DropDwellMs = 40;
+        private const int DropDwellEmptyMs = 70;
+        private const int SwapDwellMs = 300;
+        private const int MergeDwellNewGroupMs = 240;
+        private const int MergeDwellAddGroupMs = 120;
 
         private int TapSlop => (int)Math.Round(14 * scale);
         private int EdgeZone => (int)Math.Round(6 * scale);
@@ -115,6 +119,7 @@ namespace TileDesk
         private DeskInfoWindow deskInfo;
         private DragPreviewWindow dragPreviewWin;
         private SettingsWindow settingsWin;
+        private GroupPopupWindow groupPopup;
 
         private readonly List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
         private readonly List<ArtUpdate> pendingArt = new List<ArtUpdate>();
@@ -211,6 +216,7 @@ namespace TileDesk
             catch (Exception ex) { Config.Log("创建频谱窗失败: " + ex.Message); }
 
             RecomputeMetrics(true);
+            MigrateLegacyVirtualGroups();
             StartLoad();
             SetupWatchers();
             SetupWallpaperWatcher();
@@ -816,6 +822,15 @@ namespace TileDesk
                     if (it.PressSpring.Step(dt, motion)) tileMoved = true;
                 }
 
+                // 拖拽停留合并目标弹性放大与呼吸光环
+                float mergeWant = (dragging && i == mergeTarget) ? 1f : 0f;
+                if (it.MergeSpring.Target != mergeWant) it.MergeSpring.Target = mergeWant;
+                if (it.MergeSpring.IsActive)
+                {
+                    if (before.IsEmpty) before = AnimatedTileBounds(it, i);
+                    if (it.MergeSpring.Step(dt, motion)) tileMoved = true;
+                }
+
                 // 网格二维弹簧让位（支持自动排列与自由排列统一动画！）
                 if (it.PosSpringInit)
                 {
@@ -878,9 +893,11 @@ namespace TileDesk
                 }
             }
 
-            // 3) 拖拽中：独立拖拽浮层负责 60fps 丝滑平移与实时亚克力采样，主 4K 画布仅在落点/让位变化时局部重绘！
+            // 3) 拖拽中：中心区停留触发合并建组/进组，边缘区流畅互换/挤位，独立悬浮层负责 60fps 丝滑跟手
             if (dragging)
             {
+                UpdateMergeCandidate(snap, dragPos);
+
                 int pc, pr;
                 lay.CellAt(dragPos, scroll, lay.ObstacleRects(cfg, CurrentDeskInfoRect()), out pc, out pr);
                 if (pc != pendDropCol || pr != pendDropRow) { pendDropCol = pc; pendDropRow = pr; dropDwellStart = Clock.NowMs; }
@@ -995,7 +1012,7 @@ namespace TileDesk
 
         private Rectangle CurrentDropOutlineRect()
         {
-            if (!dragging || DragOverTrash()) return Rectangle.Empty;
+            if (!dragging || DragOverTrash() || mergeTarget >= 0 || mergeCandidate >= 0) return Rectangle.Empty;
             if (cfg.autoArrange && dragPreview != null)
             {
                 int slot = Array.IndexOf(dragPreview, dragIndex);
@@ -1368,6 +1385,130 @@ namespace TileDesk
             return false;
         }
 
+        private List<string> CollectFolderEntries(string folderPath)
+        {
+            var files = new List<string>();
+            if (string.IsNullOrEmpty(folderPath) || !Directory.Exists(folderPath)) return files;
+            try
+            {
+                foreach (string f in Directory.GetFileSystemEntries(folderPath))
+                {
+                    string name = Path.GetFileName(f);
+                    if (string.IsNullOrEmpty(name) || string.Equals(name, "desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                    try
+                    {
+                        if ((File.GetAttributes(f) & FileAttributes.Hidden) != 0)
+                        {
+                            string ext = Path.GetExtension(f).ToLowerInvariant();
+                            if (ext != ".lnk" && ext != ".url") continue;
+                        }
+                    }
+                    catch { }
+                    if (IsExcluded(name) || cfg.hidden.Contains(name)) continue;
+                    files.Add(f);
+                }
+            }
+            catch { }
+            return files;
+        }
+
+        private TileItem BuildItemFromPath(string p, Dictionary<string, TileItem> oldByPath)
+        {
+            bool isDir = Directory.Exists(p);
+            var it = new TileItem
+            {
+                Path = p,
+                Name = isDir ? Path.GetFileName(p) : Path.GetFileNameWithoutExtension(p),
+                Kind = isDir ? "folder" : KindOf(p),
+                Stamp = isDir ? Directory.GetLastWriteTime(p) : File.GetLastWriteTime(p)
+            };
+
+            if (oldByPath.TryGetValue(p, out TileItem prev) && prev.Stamp == it.Stamp)
+            {
+                it.Icon = prev.Icon; it.Art = prev.Art; it.Header = prev.Header;
+                it.Tint = prev.Tint; it.ArtPath = prev.ArtPath; it.SteamId = prev.SteamId;
+                it.IconSource = prev.IconSource;
+                it.CellCol = prev.CellCol; it.CellRow = prev.CellRow;
+                prev.Icon = null; prev.Art = null; prev.Header = null;
+            }
+            else if (oldByPath.TryGetValue(p, out TileItem prevPos))
+            {
+                it.CellCol = prevPos.CellCol; it.CellRow = prevPos.CellRow;
+            }
+
+            if ((it.Kind == "url" || it.Kind == "lnk") && it.SteamId == null)
+            {
+                SteamArt.ParseShortcutInfo(p, it.Kind, out string appId, out string iconFile);
+                if (appId != null) it.SteamId = appId;
+                if (iconFile != null) it.IconSource = iconFile;
+            }
+            if (it.IconSource == null) it.IconSource = it.Path;
+            return it;
+        }
+
+        private static readonly HashSet<string> DirectImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff"
+        };
+
+        private static readonly HashSet<string> ShellThumbImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".webp", ".heic", ".heif", ".avif", ".jxl", ".ico", ".svg", ".psd", ".raw", ".cr2", ".nef", ".arw", ".dng"
+        };
+
+        private void EnsureItemVisualAssets(TileItem it, bool isGroupMember = false)
+        {
+            if (it == null) return;
+            try
+            {
+                if (it.Icon == null)
+                {
+                    it.Icon = ShellIcons.GetCloned(it.IconSource, 256);
+                    it.Tint = ColorUtils.Dominant(it.Icon, Color.FromArgb(62, 74, 102));
+                }
+                if (it.Art == null)
+                {
+                    string art = ResolveLocalArt(it);
+                    if (art != null)
+                    {
+                        it.ArtPath = art;
+                        it.Art = TileCardRenderer.LoadArtScaled(art, isGroupMember ? 180 : lay.CardW);
+                        if (it.Art == null) it.ArtPath = null;
+                        else it.Tint = ColorUtils.Dominant(it.Art, it.Tint);
+                    }
+                    else if (it.Kind != "folder" && !string.IsNullOrEmpty(it.Path) && File.Exists(it.Path))
+                    {
+                        string ext = Path.GetExtension(it.Path);
+                        if (!string.IsNullOrEmpty(ext))
+                        {
+                            Bitmap thumb = null;
+                            if (DirectImageExts.Contains(ext))
+                            {
+                                long len = 0;
+                                try { len = new FileInfo(it.Path).Length; } catch { }
+                                if (len > 0 && len <= 25L * 1024 * 1024)
+                                    thumb = TileCardRenderer.LoadArtScaled(it.Path, isGroupMember ? 180 : lay.CardW);
+                                if (thumb == null)
+                                    thumb = ShellIcons.GetThumbnailCloned(it.Path, isGroupMember ? 200 : 256);
+                            }
+                            else if (ShellThumbImageExts.Contains(ext))
+                            {
+                                thumb = ShellIcons.GetThumbnailCloned(it.Path, isGroupMember ? 200 : 256);
+                            }
+
+                            if (thumb != null)
+                            {
+                                it.ArtPath = it.Path;
+                                it.Art = thumb;
+                                it.Tint = ColorUtils.Dominant(thumb, it.Tint);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
         private void LoadWorker(int ver)
         {
             List<TileItem> old;
@@ -1375,38 +1516,36 @@ namespace TileDesk
 
             var oldByPath = new Dictionary<string, TileItem>(StringComparer.OrdinalIgnoreCase);
             if (old != null)
+            {
                 foreach (TileItem o in old)
-                    if (o != null && !string.IsNullOrEmpty(o.Path)) oldByPath[o.Path] = o;
+                {
+                    if (o == null) continue;
+                    if (!string.IsNullOrEmpty(o.Path)) oldByPath[o.Path] = o;
+                    if (o.GroupMembers != null)
+                    {
+                        foreach (TileItem m in o.GroupMembers)
+                            if (m != null && !string.IsNullOrEmpty(m.Path)) oldByPath[m.Path] = m;
+                    }
+                }
+            }
 
             var list = new List<TileItem>();
             foreach (string p in CollectPaths())
             {
                 try
                 {
-                    var it = new TileItem
+                    TileItem it = BuildItemFromPath(p, oldByPath);
+                    if (it.Kind == "folder")
                     {
-                        Path = p,
-                        Name = Directory.Exists(p) ? Path.GetFileName(p) : Path.GetFileNameWithoutExtension(p),
-                        Kind = KindOf(p),
-                        Stamp = File.GetLastWriteTime(p)
-                    };
-
-                    if (oldByPath.TryGetValue(p, out TileItem prev))
-                    {
-                        it.Icon = prev.Icon; it.Art = prev.Art; it.Header = prev.Header;
-                        it.Tint = prev.Tint; it.ArtPath = prev.ArtPath; it.SteamId = prev.SteamId;
-                        it.IconSource = prev.IconSource;
-                        it.CellCol = prev.CellCol; it.CellRow = prev.CellRow;
-                        prev.Icon = null; prev.Art = null; prev.Header = null;
+                        it.GroupId = it.Path;
+                        var members = new List<TileItem>();
+                        foreach (string cp in CollectFolderEntries(p))
+                        {
+                            try { members.Add(BuildItemFromPath(cp, oldByPath)); }
+                            catch { }
+                        }
+                        it.GroupMembers = members;
                     }
-
-                    if ((it.Kind == "url" || it.Kind == "lnk") && it.SteamId == null)
-                    {
-                        SteamArt.ParseShortcutInfo(p, it.Kind, out string appId, out string iconFile);
-                        if (appId != null) it.SteamId = appId;
-                        if (iconFile != null) it.IconSource = iconFile;
-                    }
-                    if (it.IconSource == null) it.IconSource = it.Path;
                     list.Add(it);
                 }
                 catch { }
@@ -1417,26 +1556,17 @@ namespace TileDesk
             foreach (TileItem it in list)
             {
                 if (ver != loadVersion) return;
-                try
+                EnsureItemVisualAssets(it);
+                if (it.GroupMembers != null)
                 {
-                    if (it.Icon == null)
+                    foreach (TileItem m in it.GroupMembers)
                     {
-                        it.Icon = ShellIcons.GetCloned(it.IconSource, 256);
-                        it.Tint = ColorUtils.Dominant(it.Icon, Color.FromArgb(62, 74, 102));
+                        if (ver != loadVersion) return;
+                        EnsureItemVisualAssets(m, isGroupMember: true);
                     }
-                    if (it.Art == null)
-                    {
-                        string art = ResolveLocalArt(it);
-                        if (art != null)
-                        {
-                            it.ArtPath = art;
-                            it.Art = TileCardRenderer.LoadArtScaled(art, lay.CardW);
-                            if (it.Art == null) it.ArtPath = null;
-                            else it.Tint = ColorUtils.Dominant(it.Art, it.Tint);
-                        }
-                    }
+                    if (it.GroupMembers.Count > 0 && it.Art == null)
+                        it.Tint = it.GroupMembers[0].Tint;
                 }
-                catch { }
             }
 
             if (ver != loadVersion) return;
@@ -1454,7 +1584,15 @@ namespace TileDesk
             if (cfg.downloadSteamArt)
             {
                 var need = new List<TileItem>();
-                foreach (TileItem it in list) if (it.SteamId != null && it.Art == null) need.Add(it);
+                foreach (TileItem it in list)
+                {
+                    if (it.SteamId != null && it.Art == null) need.Add(it);
+                    if (it.GroupMembers != null)
+                    {
+                        foreach (TileItem m in it.GroupMembers)
+                            if (m != null && m.SteamId != null && m.Art == null) need.Add(m);
+                    }
+                }
                 int next = 0, workers = Math.Min(3, need.Count);
                 for (int w = 0; w < workers; w++)
                 {
@@ -1516,6 +1654,25 @@ namespace TileDesk
                 if (u.Header != null) u.Item.Header = u.Header;
                 u.Item.DropCache();
             }
+
+            // 若异步拉取到封面的卡片属于某个分组，同步清空该分组卡片缓存以即时刷新 2x3 缩略图及已展开浮窗
+            List<TileItem> curView;
+            lock (dataLock) curView = view;
+            foreach (TileItem g in curView)
+            {
+                if (g == null || !g.IsGroup) continue;
+                foreach (var u in batch)
+                {
+                    if (g.GroupMembers.Contains(u.Item))
+                    {
+                        g.DropCache();
+                        if (groupPopup != null && string.Equals(groupPopup.GroupId, g.GroupId, StringComparison.OrdinalIgnoreCase))
+                            groupPopup.RefreshMembers(g);
+                        break;
+                    }
+                }
+            }
+
             MarkDirtyAll();
             Wake(350);
         }
@@ -1524,6 +1681,13 @@ namespace TileDesk
         {
             List<TileItem> src;
             lock (dataLock) src = new List<TileItem>(allItems);
+
+            // 按 cfg.groups 中保存的自定义子项顺序对真实桌面文件夹内成员排序（无配置时按文件名自然排序）
+            foreach (TileItem it in src)
+            {
+                if (it == null || !it.IsGroup || it.GroupMembers == null || it.GroupMembers.Count <= 1) continue;
+                SortFolderMembers(it);
+            }
 
             string mode = cfg.sortMode ?? "Name";
             Comparison<TileItem> cmp;
@@ -1543,8 +1707,8 @@ namespace TileDesk
                 for (int i = 0; i < cfg.order.Count; i++) rank[cfg.order[i]] = i;
                 src.Sort((a, b) =>
                 {
-                    bool ha = rank.TryGetValue(Path.GetFileName(a.Path), out int ra);
-                    bool hb = rank.TryGetValue(Path.GetFileName(b.Path), out int rb);
+                    bool ha = rank.TryGetValue(TileLayoutEngine.PosKey(a), out int ra);
+                    bool hb = rank.TryGetValue(TileLayoutEngine.PosKey(b), out int rb);
                     if (ha && hb) return ra.CompareTo(rb);
                     if (ha) return -1;
                     if (hb) return 1;
@@ -1570,8 +1734,42 @@ namespace TileDesk
             }
 
             if (invalidateAll) InvalidateAllCards();
+            if (groupPopup != null)
+            {
+                TileItem activeGrp = FindGroupTile(groupPopup.GroupId);
+                if (activeGrp != null) groupPopup.RefreshMembers(activeGrp);
+                else CloseGroupPopup();
+            }
             MarkDirtyAll();
             Wake(700);
+        }
+
+        private void SortFolderMembers(TileItem folderTile)
+        {
+            if (folderTile == null || folderTile.GroupMembers == null || folderTile.GroupMembers.Count <= 1) return;
+            string key = TileLayoutEngine.PosKey(folderTile);
+            TileGroupConfig orderCfg = cfg.groups?.Find(g => string.Equals(g.id, key, StringComparison.OrdinalIgnoreCase));
+            if (orderCfg != null && orderCfg.items != null && orderCfg.items.Count > 0)
+            {
+                var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < orderCfg.items.Count; i++)
+                    if (!string.IsNullOrEmpty(orderCfg.items[i]) && !rank.ContainsKey(orderCfg.items[i]))
+                        rank[orderCfg.items[i]] = i;
+
+                folderTile.GroupMembers.Sort((a, b) =>
+                {
+                    bool ha = rank.TryGetValue(TileLayoutEngine.PosKey(a), out int ra);
+                    bool hb = rank.TryGetValue(TileLayoutEngine.PosKey(b), out int rb);
+                    if (ha && hb) return ra.CompareTo(rb);
+                    if (ha) return -1;
+                    if (hb) return 1;
+                    return string.Compare(a.Name, b.Name, StringComparison.CurrentCulture);
+                });
+            }
+            else
+            {
+                folderTile.GroupMembers.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.CurrentCulture));
+            }
         }
 
         private static string KindOf(string p)
@@ -1665,21 +1863,28 @@ namespace TileDesk
                 if (!leftDown) { EndDrag(true); return; }
                 dragPos = pt;
 
-                // 即时零延迟驱动独立拖拽悬浮层（封面卡 0.05ms 纯 GPU 跟手，亚克力卡 <0.8ms 实时采样且按 12ms 节流）
-                if (dragPreviewWin != null && !dragPreviewWin.IsDisposed)
+                // 即时零延迟驱动独立拖拽悬浮层（封面卡 0.05ms 纯 GPU 跟手，亚克力卡 <0.8ms 实时采样）
+                List<TileItem> dsnap;
+                lock (dataLock) dsnap = view;
+                if (dragPreviewWin != null && !dragPreviewWin.IsDisposed && dragIndex >= 0 && dragIndex < dsnap.Count)
                 {
-                    List<TileItem> dsnap;
-                    lock (dataLock) dsnap = view;
-                    if (dragIndex >= 0 && dragIndex < dsnap.Count)
-                    {
-                        dragPreviewWin.UpdateDrag(renderer, dsnap[dragIndex], PointToScreen(pt), DragOverTrash(),
-                            cfg, lay, wallpaperBlurSat, accent, shadowCol, fromClock: false);
-                    }
+                    dragPreviewWin.UpdateDrag(renderer, dsnap[dragIndex], PointToScreen(pt), DragOverTrash(),
+                        cfg, lay, wallpaperBlurSat, accent, shadowCol, fromClock: false);
+                }
+
+                UpdateMergeCandidate(dsnap, pt);
+
+                int hoverCard = lay.IndexAt(pt, scroll);
+                if (hoverCard != dragHoverCard)
+                {
+                    dragHoverCard = hoverCard;
+                    dropDwellStart = Clock.NowMs;
                 }
 
                 if (cfg.autoArrange)
                 {
-                    pendDropIndex = lay.InsertIndexAt(pt, scroll, ViewCount());
+                    int pi = lay.InsertIndexAt(pt, scroll, dsnap.Count);
+                    if (pi != pendDropIndex) { pendDropIndex = pi; dropDwellStart = Clock.NowMs; }
                     ApplyPendingDrop(false);
                 }
                 else
@@ -1688,7 +1893,7 @@ namespace TileDesk
                     if (c != pendDropCol || r != pendDropRow) { pendDropCol = c; pendDropRow = r; dropDwellStart = Clock.NowMs; }
                     ApplyPendingDrop(false);
                 }
-                Wake(350);
+                Wake(420);
                 return;
             }
 
@@ -1770,11 +1975,16 @@ namespace TileDesk
 
         private void StartDrag(int index, Point pt)
         {
+            CloseGroupPopup();
             dragging = true;
             dragIndex = index;
             dragPos = pt;
             selIndex = -1;
             hoverIndex = -1;
+            mergeCandidate = -1;
+            mergeTarget = -1;
+            dragHoverCard = -1;
+            mergeDwellStart = Clock.NowMs;
 
             if (cfg.autoArrange)
             {
@@ -1810,22 +2020,79 @@ namespace TileDesk
             Wake(600);
         }
 
-        private void ApplyPendingDrop(bool force)
+        /// <summary>
+        /// 判定拖拽中心合并候选：单卡停在已有分组中心 74% 区满 120ms、或普通卡中心 64% 区满 240ms 即亮起合并光环；
+        /// 若移出核心区则取消合并，并要求在边缘停留满 260ms 才触发换位/挤位，避免从左右拖入文件夹时提前换位。
+        /// </summary>
+        private void UpdateMergeCandidate(List<TileItem> snap, Point pt)
         {
-            if (!dragging) return;
-            bool dwellOk = force || Clock.Passed(dropDwellStart, DropDwellMs);
-            if (cfg.autoArrange)
+            if (!dragging || DragOverTrash() || dragIndex < 0 || dragIndex >= snap.Count || snap[dragIndex].IsGroup)
             {
-                if (pendDropIndex >= 0) dropIndex = pendDropIndex;
-                if (dwellOk) RebuildDragPreview();
+                mergeCandidate = -1;
+                mergeTarget = -1;
+                return;
+            }
+
+            int mc = lay.CoreMergeTargetAt(pt, scroll, dragIndex, snap, cfg.autoArrange ? dragPreview : null);
+            if (mc < 0 || mc >= snap.Count)
+            {
+                mergeCandidate = -1;
+                mergeTarget = -1;
+                return;
+            }
+
+            if (mc != mergeCandidate)
+            {
+                mergeCandidate = mc;
+                mergeDwellStart = Clock.NowMs;
+                mergeTarget = -1;
             }
             else
             {
-                if (pendDropCol >= 0) { dropCol = pendDropCol; dropRow = pendDropRow; }
+                int needMs = snap[mc].IsGroup ? MergeDwellAddGroupMs : MergeDwellNewGroupMs;
+                if (Clock.Passed(mergeDwellStart, needMs))
+                    mergeTarget = mc;
+            }
+        }
+
+        private void ApplyPendingDrop(bool force)
+        {
+            if (!dragging) return;
+            // 鼠标位于目标卡中心合并核心区时，锁住目标卡并重置换位计时，彻底防止目标卡提前逃跑让位！
+            if (!force && (mergeCandidate >= 0 || mergeTarget >= 0))
+            {
+                freeSwapIndex = -1;
+                dropDwellStart = Clock.NowMs;
+                return;
+            }
+
+            if (cfg.autoArrange)
+            {
+                bool swapOk = force || Clock.Passed(dropDwellStart, SwapDwellMs);
+                if (swapOk)
+                {
+                    if (pendDropIndex >= 0) dropIndex = pendDropIndex;
+                    RebuildDragPreview();
+                }
+            }
+            else
+            {
+                bool hasOccupant = pendDropCol >= 0 &&
+                    lay.CellOwner.TryGetValue(TileLayoutEngine.CellKey(pendDropCol, pendDropRow), out int own) &&
+                    own != dragIndex;
+                int needMs = hasOccupant ? SwapDwellMs : DropDwellEmptyMs;
+                bool dwellOk = force || Clock.Passed(dropDwellStart, needMs);
+
                 if (dwellOk)
                 {
-                    freeSwapIndex = (dropCol >= 0 && lay.CellOwner.TryGetValue(TileLayoutEngine.CellKey(dropCol, dropRow), out int own) &&
-                                     own != dragIndex) ? own : -1;
+                    if (pendDropCol >= 0) { dropCol = pendDropCol; dropRow = pendDropRow; }
+                    freeSwapIndex = (dropCol >= 0 && lay.CellOwner.TryGetValue(TileLayoutEngine.CellKey(dropCol, dropRow), out int curOwn) &&
+                                     curOwn != dragIndex) ? curOwn : -1;
+                }
+                else if (hasOccupant)
+                {
+                    // 在目标卡边缘尚未停够 SwapDwellMs 之前，不提前触发换位预览
+                    freeSwapIndex = -1;
                 }
             }
         }
@@ -1856,6 +2123,7 @@ namespace TileDesk
         private void EndDrag(bool commit)
         {
             int from = dragIndex;
+            int mergedInto = mergeTarget;
             if (dragging && !DragOverTrash())
             {
                 lay.CellAt(dragPos, scroll, lay.ObstacleRects(cfg, CurrentDeskInfoRect()), out pendDropCol, out pendDropRow);
@@ -1868,18 +2136,21 @@ namespace TileDesk
             List<TileItem> snap;
             lock (dataLock) snap = new List<TileItem>(view);
 
-            // 让被拖卡片从光标位置优雅弹簧滑入最终落位
-            if (from >= 0 && from < snap.Count && !onTrash)
+            TileItem movedItem = (from >= 0 && from < snap.Count) ? snap[from] : null;
+            TileItem mergeTargetItem = (commit && !onTrash && mergedInto >= 0 && mergedInto < snap.Count &&
+                mergedInto != from && movedItem != null && !movedItem.IsGroup) ? snap[mergedInto] : null;
+
+            // 让被拖卡片从光标位置优雅弹簧滑入最终落位（合并进组时不需要滑回）
+            if (movedItem != null && !onTrash && mergeTargetItem == null)
             {
                 lay.CellAtF(dragPos, scroll, out float fc, out float fr);
-                snap[from].PosSpring.Snap(fc, fr);
-                snap[from].PosSpringInit = true;
+                movedItem.PosSpring.Snap(fc, fr);
+                movedItem.PosSpringInit = true;
             }
 
             bool freeMoved = false;
-            TileItem movedItem = (from >= 0 && from < snap.Count) ? snap[from] : null;
             List<TileItem> reordered = null;
-            if (commit && movedItem != null && !onTrash)
+            if (commit && movedItem != null && !onTrash && mergeTargetItem == null)
             {
                 if (!cfg.autoArrange)
                 {
@@ -1907,14 +2178,19 @@ namespace TileDesk
 
             dragging = false; dragIndex = -1; dropIndex = -1; dragPreview = null;
             dropCol = -1; dropRow = -1; freeSwapIndex = -1;
+            mergeCandidate = -1; mergeTarget = -1; dragHoverCard = -1;
             pressCandidate = false; pressIndex = -1;
             Cursor = Cursors.Default;
             try { Native.ReleaseCapture(); } catch { }
 
-            if (reordered != null)
+            if (mergeTargetItem != null)
+            {
+                MergeTileIntoTarget(movedItem, mergeTargetItem, mergedInto);
+            }
+            else if (reordered != null)
             {
                 cfg.order = new List<string>();
-                foreach (TileItem it in reordered) cfg.order.Add(Path.GetFileName(it.Path));
+                foreach (TileItem it in reordered) cfg.order.Add(TileLayoutEngine.PosKey(it));
                 cfg.sortMode = "Custom";
                 cfg.sortDescending = false;
                 // 传 invalidateAll: false 保留未换位卡片及封面卡缓存，仅同步重烤真正换了格子的无封面亚克力卡
@@ -1927,7 +2203,7 @@ namespace TileDesk
                 SyncMovedAcrylicCards(Clock.Now);
                 cfg.Save();
             }
-            else if (from >= 0 && from < snap.Count && !onTrash)
+            else if (movedItem != null && !onTrash)
             {
                 // 取消/拖回原位时，把拖拽期间曾让位重烤过的其他亚克力卡也立即同步烤回原格背景
                 SyncMovedAcrylicCards(Clock.Now);
@@ -1938,7 +2214,517 @@ namespace TileDesk
             MarkDirty(Rectangle.Inflate(lay.TrashRect, (int)(16 * scale), (int)(16 * scale)));
             Wake(550);
 
-            if (commit && onTrash && from >= 0) DeleteToRecycleBin(from);
+            if (commit && onTrash && movedItem != null)
+            {
+                DeleteTileToRecycleBin(movedItem, null);
+            }
+        }
+
+        // ================================================================
+        //  真实桌面文件夹分组操作（直接同步桌面真实文件夹，与 Windows 原生桌面完全一致）
+        // ================================================================
+
+        private static string UserDesktopDir() =>
+            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+
+        /// <summary>
+        /// 一次性无损迁移：若 config.json 中存在旧版虚拟分组（id 非现有桌面文件夹名，且其 items 仍在桌面根目录），
+        /// 自动在用户桌面创建真实文件夹并迁入对应文件，保留原网格位置与组内排序，使所有分组与桌面完全对齐。
+        /// </summary>
+        private void MigrateLegacyVirtualGroups()
+        {
+            if (cfg.groups == null || cfg.groups.Count == 0) return;
+
+            string userDesk = UserDesktopDir();
+            string pubDesk = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+            var searchDirs = new List<string>();
+            if (!string.IsNullOrEmpty(userDesk) && Directory.Exists(userDesk)) searchDirs.Add(userDesk);
+            if (!string.IsNullOrEmpty(pubDesk) && Directory.Exists(pubDesk)) searchDirs.Add(pubDesk);
+            foreach (string ex in cfg.extraFolders)
+                if (!string.IsNullOrEmpty(ex) && Directory.Exists(ex)) searchDirs.Add(ex);
+
+            bool changed = false;
+            var keep = new List<TileGroupConfig>(cfg.groups.Count);
+
+            foreach (TileGroupConfig g in cfg.groups)
+            {
+                if (g == null || string.IsNullOrWhiteSpace(g.id)) { changed = true; continue; }
+
+                // 已是对应桌面真实文件夹的排序记录，直接保留
+                bool isExistingFolder = false;
+                foreach (string d in searchDirs)
+                {
+                    if (Directory.Exists(Path.Combine(d, g.id))) { isExistingFolder = true; break; }
+                }
+                if (isExistingFolder)
+                {
+                    keep.Add(g);
+                    continue;
+                }
+
+                // 收集旧虚拟分组中当前仍在桌面根目录的真实条目
+                var toMove = new List<string>();
+                if (g.items != null)
+                {
+                    foreach (string fn in g.items)
+                    {
+                        if (string.IsNullOrWhiteSpace(fn)) continue;
+                        foreach (string d in searchDirs)
+                        {
+                            string full = Path.Combine(d, fn);
+                            if (File.Exists(full) || Directory.Exists(full))
+                            {
+                                toMove.Add(full);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (toMove.Count == 0)
+                {
+                    changed = true;
+                    continue;
+                }
+
+                // 清理非法文件名字符后在用户桌面创建真实文件夹
+                string rawName = string.IsNullOrWhiteSpace(g.name) ? "新建文件夹" : g.name.Trim();
+                foreach (char bad in Path.GetInvalidFileNameChars()) rawName = rawName.Replace(bad, '_');
+                if (string.IsNullOrWhiteSpace(rawName)) rawName = "新建文件夹";
+
+                string newDir = UniquePathInDir(userDesk, rawName, "", true);
+                try { Directory.CreateDirectory(newDir); }
+                catch (Exception ex)
+                {
+                    Config.Log($"迁移旧虚拟分组「{rawName}」建目录失败: {ex.Message}");
+                    continue;
+                }
+
+                var movedNames = new List<string>(toMove.Count);
+                foreach (string src in toMove)
+                {
+                    if (MoveEntryToDir(src, newDir, out string dst, out _))
+                        movedNames.Add(Path.GetFileName(dst));
+                }
+
+                if (movedNames.Count == 0)
+                {
+                    TryDeleteEmptyFolder(newDir);
+                    changed = true;
+                    continue;
+                }
+
+                string folderKey = Path.GetFileName(newDir);
+                string legacyKey = "group:" + g.id;
+                RenameConfigKey(legacyKey, folderKey);
+
+                keep.Add(new TileGroupConfig { id = folderKey, name = folderKey, items = movedNames });
+                changed = true;
+                Config.Log($"已将旧虚拟分组「{g.name}」自动迁移为真实桌面文件夹: {newDir} ({movedNames.Count} 项)");
+            }
+
+            if (changed)
+            {
+                cfg.groups = keep;
+                cfg.Save();
+            }
+        }
+
+        private static string UniquePathInDir(string dir, string baseName, string ext, bool isDir)
+        {
+            string candidate = Path.Combine(dir, baseName + ext);
+            if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+            for (int n = 2; n < 500; n++)
+            {
+                string next = Path.Combine(dir, $"{baseName} ({n}){ext}");
+                if (!File.Exists(next) && !Directory.Exists(next)) return next;
+            }
+            return Path.Combine(dir, $"{baseName}_{Guid.NewGuid().ToString("N").Substring(0, 4)}{ext}");
+        }
+
+        private bool MoveEntryToDir(string srcPath, string destDir, out string movedPath, out string error)
+        {
+            movedPath = null;
+            error = null;
+            if (string.IsNullOrWhiteSpace(srcPath) || string.IsNullOrWhiteSpace(destDir)) { error = "路径无效。"; return false; }
+            bool isDir = Directory.Exists(srcPath);
+            if (!isDir && !File.Exists(srcPath)) { error = "源文件不存在。"; return false; }
+
+            try { if (!Directory.Exists(destDir)) Directory.CreateDirectory(destDir); }
+            catch (Exception ex) { error = ex.Message; return false; }
+
+            string srcParent = Path.GetDirectoryName(srcPath) ?? "";
+            if (string.Equals(srcParent.TrimEnd('\\'), destDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            {
+                movedPath = srcPath;
+                return true;
+            }
+
+            string baseName = isDir ? Path.GetFileName(srcPath) : Path.GetFileNameWithoutExtension(srcPath);
+            string ext = isDir ? "" : (Path.GetExtension(srcPath) ?? "");
+            string destPath = UniquePathInDir(destDir, baseName, ext, isDir);
+
+            try
+            {
+                if (isDir) Directory.Move(srcPath, destPath);
+                else File.Move(srcPath, destPath);
+                movedPath = destPath;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // 跨卷或源在公共桌面需要提权时，自动回退到 Windows Shell FO_MOVE（触发原生 UAC 且支持撤销）
+                if (Native.ShellMove(Handle, srcPath, destPath) && (File.Exists(destPath) || Directory.Exists(destPath)))
+                {
+                    movedPath = destPath;
+                    return true;
+                }
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static bool IsFolderEffectivelyEmpty(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return true;
+            try
+            {
+                foreach (string entry in Directory.GetFileSystemEntries(dir))
+                {
+                    string name = Path.GetFileName(entry);
+                    if (!string.Equals(name, "desktop.ini", StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private void TryDeleteEmptyFolder(string dir)
+        {
+            if (!IsFolderEffectivelyEmpty(dir)) return;
+            try
+            {
+                string ini = Path.Combine(dir, "desktop.ini");
+                if (File.Exists(ini))
+                {
+                    try { File.SetAttributes(ini, FileAttributes.Normal); File.Delete(ini); } catch { }
+                }
+                Directory.Delete(dir, false);
+            }
+            catch
+            {
+                try { Native.SendToRecycleBin(Handle, dir); } catch { }
+            }
+        }
+
+        private void SetPositionKey(string key, int col, int row)
+        {
+            if (string.IsNullOrEmpty(key) || col < 0 || row < 0) return;
+            cfg.positions.RemoveAll(p =>
+            {
+                int bar = p.IndexOf('|');
+                return bar > 0 && string.Equals(p.Substring(0, bar), key, StringComparison.OrdinalIgnoreCase);
+            });
+            cfg.positions.Add($"{key}|{col}|{row}");
+        }
+
+        private void RenameConfigKey(string oldKey, string newKey)
+        {
+            if (string.IsNullOrEmpty(oldKey) || string.IsNullOrEmpty(newKey)) return;
+            for (int i = 0; i < cfg.positions.Count; i++)
+            {
+                int bar = cfg.positions[i].IndexOf('|');
+                if (bar > 0 && string.Equals(cfg.positions[i].Substring(0, bar), oldKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.positions[i] = newKey + cfg.positions[i].Substring(bar);
+                    break;
+                }
+            }
+            for (int i = 0; i < cfg.order.Count; i++)
+            {
+                if (string.Equals(cfg.order[i], oldKey, StringComparison.OrdinalIgnoreCase))
+                    cfg.order[i] = newKey;
+            }
+            if (cfg.groups != null)
+            {
+                foreach (var g in cfg.groups)
+                {
+                    if (g == null) continue;
+                    if (string.Equals(g.id, oldKey, StringComparison.OrdinalIgnoreCase)) g.id = newKey;
+                    if (g.items != null)
+                    {
+                        for (int k = 0; k < g.items.Count; k++)
+                            if (string.Equals(g.items[k], oldKey, StringComparison.OrdinalIgnoreCase))
+                                g.items[k] = newKey;
+                    }
+                }
+            }
+        }
+
+        private void MergeTileIntoTarget(TileItem dragged, TileItem target, int targetViewIdx)
+        {
+            if (dragged == null || target == null || dragged.IsGroup) return;
+            if (string.Equals(dragged.Path, target.Path, StringComparison.OrdinalIgnoreCase)) return;
+
+            int targetCol = targetViewIdx >= 0 && targetViewIdx < lay.CellCol.Length ? lay.CellCol[targetViewIdx] : target.CellCol;
+            int targetRow = targetViewIdx >= 0 && targetViewIdx < lay.CellRow.Length ? lay.CellRow[targetViewIdx] : target.CellRow;
+            string draggedKey = TileLayoutEngine.PosKey(dragged);
+
+            if (target.IsGroup && Directory.Exists(target.Path))
+            {
+                if (!MoveEntryToDir(dragged.Path, target.Path, out _, out string err))
+                {
+                    MessageBox.Show($"无法将「{dragged.Name}」移入文件夹「{target.Name}」：\n{err}",
+                        "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                target.LaunchAnim = 0.85f;
+                cfg.positions.RemoveAll(p => p.StartsWith(draggedKey + "|", StringComparison.OrdinalIgnoreCase));
+                cfg.Save();
+                RefreshItems();
+                return;
+            }
+
+            // 两张普通卡片合体：直接在用户桌面新建真实文件夹并将两张卡片移入
+            string desktop = UserDesktopDir();
+            string baseName = (dragged.SteamId != null && target.SteamId != null) ? "游戏合集" : "新建文件夹";
+            string newDir = UniquePathInDir(desktop, baseName, "", true);
+
+            try { Directory.CreateDirectory(newDir); }
+            catch (Exception ex)
+            {
+                MessageBox.Show("创建桌面文件夹失败：" + ex.Message, "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            bool ok1 = MoveEntryToDir(target.Path, newDir, out _, out string err1);
+            bool ok2 = MoveEntryToDir(dragged.Path, newDir, out _, out string err2);
+            if (!ok1 && !ok2)
+            {
+                TryDeleteEmptyFolder(newDir);
+                MessageBox.Show($"合并文件夹失败：\n{err1 ?? err2}", "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string folderKey = Path.GetFileName(newDir);
+            string targetKey = TileLayoutEngine.PosKey(target);
+            if (!cfg.autoArrange && targetCol >= 0 && targetRow >= 0)
+            {
+                SetPositionKey(folderKey, targetCol, targetRow);
+            }
+            else if (cfg.autoArrange && string.Equals(cfg.sortMode, "Custom", StringComparison.OrdinalIgnoreCase))
+            {
+                int idx = cfg.order.FindIndex(x => string.Equals(x, targetKey, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0) cfg.order[idx] = folderKey;
+                cfg.order.RemoveAll(x => string.Equals(x, draggedKey, StringComparison.OrdinalIgnoreCase));
+            }
+            cfg.Save();
+            RefreshItems();
+        }
+
+        public void OpenGroupPopup(int viewIndex)
+        {
+            TileItem grp;
+            lock (dataLock)
+            {
+                if (viewIndex < 0 || viewIndex >= view.Count) return;
+                grp = view[viewIndex];
+            }
+            if (grp == null || !grp.IsGroup) return;
+
+            Rectangle cardR = lay.CardRect(viewIndex, scroll);
+            Point anchorScreen = PointToScreen(new Point(cardR.X + cardR.Width / 2, cardR.Y + cardR.Height / 2));
+
+            try
+            {
+                CloseGroupPopup();
+                WpfHost.EnsureApplication();
+                groupPopup = new GroupPopupWindow(this, grp, anchorScreen, accent);
+                groupPopup.Closed += (s, e) => { if (ReferenceEquals(groupPopup, s)) groupPopup = null; };
+                groupPopup.ShowPopup();
+            }
+            catch (Exception ex) { Config.Log("打开分组浮层失败: " + ex.Message); }
+        }
+
+        public void CloseGroupPopup()
+        {
+            var gp = groupPopup;
+            groupPopup = null;
+            if (gp != null)
+            {
+                try { gp.SafeClose(); } catch { }
+            }
+        }
+
+        public void RenameGroup(string groupId, string newName)
+        {
+            if (string.IsNullOrWhiteSpace(groupId) || string.IsNullOrWhiteSpace(newName) || !Directory.Exists(groupId)) return;
+            string clean = newName.Trim();
+            if (clean.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                MessageBox.Show("文件夹名称包含非法字符。", "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string parent = Path.GetDirectoryName(groupId);
+            string oldKey = Path.GetFileName(groupId);
+            if (string.Equals(oldKey, clean, StringComparison.Ordinal)) return;
+
+            string newDir = Path.Combine(parent, clean);
+            if (!string.Equals(groupId, newDir, StringComparison.OrdinalIgnoreCase) &&
+                (Directory.Exists(newDir) || File.Exists(newDir)))
+            {
+                MessageBox.Show("桌面已存在同名文件夹或文件。", "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try
+            {
+                Directory.Move(groupId, newDir);
+            }
+            catch (Exception ex)
+            {
+                if (!Native.ShellMove(Handle, groupId, newDir) || !Directory.Exists(newDir))
+                {
+                    MessageBox.Show("重命名文件夹失败：" + ex.Message, "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+
+            RenameConfigKey(oldKey, clean);
+            cfg.Save();
+
+            TileItem curGrp = FindGroupTile(groupId);
+            if (curGrp != null)
+            {
+                curGrp.Path = newDir;
+                curGrp.GroupId = newDir;
+                curGrp.Name = clean;
+                curGrp.FittedLabel = null;
+                curGrp.DropCache();
+            }
+            groupPopup?.UpdateGroupId(newDir);
+            RefreshItems();
+        }
+
+        public void DissolveGroup(string groupId)
+        {
+            if (string.IsNullOrWhiteSpace(groupId) || !Directory.Exists(groupId)) return;
+            CloseGroupPopup();
+
+            int oldCol = -1, oldRow = -1;
+            TileItem curGrp = FindGroupTile(groupId);
+            if (curGrp != null) { oldCol = curGrp.CellCol; oldRow = curGrp.CellRow; }
+
+            string desktop = UserDesktopDir();
+            string[] entries;
+            try { entries = Directory.GetFileSystemEntries(groupId); }
+            catch (Exception ex)
+            {
+                MessageBox.Show("读取文件夹失败：" + ex.Message, "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            bool inheritedSlot = false;
+            int failCount = 0;
+            foreach (string entry in entries)
+            {
+                string fn = Path.GetFileName(entry);
+                if (string.Equals(fn, "desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                if (MoveEntryToDir(entry, desktop, out string movedPath, out _))
+                {
+                    if (!inheritedSlot && !cfg.autoArrange && oldCol >= 0 && oldRow >= 0 && !string.IsNullOrEmpty(movedPath))
+                    {
+                        SetPositionKey(Path.GetFileName(movedPath), oldCol, oldRow);
+                        inheritedSlot = true;
+                    }
+                }
+                else
+                {
+                    failCount++;
+                }
+            }
+
+            if (failCount == 0) TryDeleteEmptyFolder(groupId);
+            else MessageBox.Show($"有 {failCount} 个项目未能移回桌面，已保留原文件夹。", "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+
+            string oldKey = Path.GetFileName(groupId);
+            cfg.groups?.RemoveAll(g => string.Equals(g.id, oldKey, StringComparison.OrdinalIgnoreCase));
+            cfg.Save();
+            RefreshItems();
+        }
+
+        public void RemoveFromGroup(string groupId, TileItem member, Point? dropScreenPt)
+        {
+            if (string.IsNullOrWhiteSpace(groupId) || member == null) return;
+            string desktop = UserDesktopDir();
+            if (!MoveEntryToDir(member.Path, desktop, out string movedPath, out string err))
+            {
+                MessageBox.Show($"无法将「{member.Name}」移回桌面：\n{err}", "TileDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // 若是从分组浮窗直接拖到桌面某空格子松手（自由排列），把该文件落到对应格子
+            if (dropScreenPt.HasValue && !cfg.autoArrange && !string.IsNullOrEmpty(movedPath))
+            {
+                Point clientPt = PointToClient(dropScreenPt.Value);
+                lay.CellAt(clientPt, scroll, lay.ObstacleRects(cfg, CurrentDeskInfoRect()), out int dc, out int dr);
+                if (!lay.CellOwner.ContainsKey(TileLayoutEngine.CellKey(dc, dr)))
+                    SetPositionKey(Path.GetFileName(movedPath), dc, dr);
+            }
+
+            // 文件夹完全清空（0 项）时自动删除空文件夹并收起浮窗
+            bool becameEmpty = IsFolderEffectivelyEmpty(groupId);
+            if (becameEmpty)
+            {
+                TryDeleteEmptyFolder(groupId);
+                string oldKey = Path.GetFileName(groupId);
+                cfg.groups?.RemoveAll(g => string.Equals(g.id, oldKey, StringComparison.OrdinalIgnoreCase));
+                CloseGroupPopup();
+            }
+
+            cfg.Save();
+            RefreshItems();
+        }
+
+        public void ReorderGroupMember(string groupId, int fromIdx, int toIdx)
+        {
+            if (string.IsNullOrWhiteSpace(groupId) || fromIdx == toIdx) return;
+            TileItem curGrp = FindGroupTile(groupId);
+            if (curGrp == null || curGrp.GroupMembers == null) return;
+            if (fromIdx < 0 || fromIdx >= curGrp.GroupMembers.Count || toIdx < 0 || toIdx >= curGrp.GroupMembers.Count) return;
+
+            TileItem moving = curGrp.GroupMembers[fromIdx];
+            curGrp.GroupMembers.RemoveAt(fromIdx);
+            curGrp.GroupMembers.Insert(toIdx, moving);
+
+            if (cfg.groups == null) cfg.groups = new List<TileGroupConfig>();
+            string folderKey = TileLayoutEngine.PosKey(curGrp);
+            TileGroupConfig orderCfg = cfg.groups.Find(x => string.Equals(x.id, folderKey, StringComparison.OrdinalIgnoreCase));
+            if (orderCfg == null)
+            {
+                orderCfg = new TileGroupConfig { id = folderKey, name = curGrp.Name };
+                cfg.groups.Add(orderCfg);
+            }
+            orderCfg.items = new List<string>(curGrp.GroupMembers.Count);
+            foreach (TileItem m in curGrp.GroupMembers)
+                orderCfg.items.Add(TileLayoutEngine.PosKey(m));
+            cfg.Save();
+
+            curGrp.DropCache();
+            SyncMovedAcrylicCards(Clock.Now);
+            MarkDirtyAll();
+            Wake(350);
+            groupPopup?.RefreshMembers(curGrp);
+        }
+
+        private TileItem FindGroupTile(string groupId)
+        {
+            List<TileItem> cur;
+            lock (dataLock) cur = view;
+            foreach (var it in cur)
+                if (it.IsGroup && string.Equals(it.GroupId, groupId, StringComparison.OrdinalIgnoreCase)) return it;
+            return null;
         }
 
         /// <summary>同步重烤全部当前格子坐标与缓存坐标不一致的无封面亚克力卡，并在主画布立刻落盘一帧。</summary>
@@ -2172,12 +2958,22 @@ namespace TileDesk
                     var w = new FileSystemWatcher(d)
                     {
                         NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite,
-                        IncludeSubdirectories = false
+                        IncludeSubdirectories = true
                     };
                     FileSystemEventHandler onChg = (s, ev) =>
                     {
-                        string ext = Path.GetExtension(ev.Name ?? "").ToLowerInvariant();
-                        if (ext == ".lnk" || ext == ".url") watchDueMs = Clock.NowMs + 1000;
+                        string rel = ev.Name ?? "";
+                        if (string.IsNullOrEmpty(rel)) return;
+                        // 仅监听桌面根目录与一级文件夹内的增删改，过滤深层子目录与临时文件避免抖动
+                        int depth = 0;
+                        for (int k = 0; k < rel.Length; k++)
+                            if (rel[k] == '\\' || rel[k] == '/') depth++;
+                        if (depth > 1) return;
+                        string fn = Path.GetFileName(rel);
+                        if (string.Equals(fn, "desktop.ini", StringComparison.OrdinalIgnoreCase) ||
+                            fn.StartsWith("~$", StringComparison.Ordinal) ||
+                            fn.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return;
+                        watchDueMs = Clock.NowMs + 550;
                     };
                     w.Created += onChg; w.Deleted += onChg; w.Changed += onChg;
                     w.Renamed += (s, ev) => onChg(s, ev);
@@ -2330,7 +3126,13 @@ namespace TileDesk
                         lay.IndexAt(up, scroll) == pressIndex)
                     {
                         StartRipple(pressIndex, up);
-                        Launch(pressIndex);
+                        int clickedIdx = pressIndex;
+                        bool isGrp = false;
+                        lock (dataLock) { isGrp = clickedIdx >= 0 && clickedIdx < view.Count && view[clickedIdx].IsGroup; }
+                        if (isGrp)
+                            BeginInvoke((MethodInvoker)delegate { OpenGroupPopup(clickedIdx); });
+                        else
+                            Launch(clickedIdx);
                     }
                 }
                 pressCandidate = false; pressIndex = -1;
@@ -2420,6 +3222,7 @@ namespace TileDesk
                     tray = null;
                     try { ti?.Dispose(); } catch { }
                 }
+                try { CloseGroupPopup(); } catch { }
                 try { settingsWin?.Close(); } catch { }
                 surface.Dispose();
                 renderer.Dispose();

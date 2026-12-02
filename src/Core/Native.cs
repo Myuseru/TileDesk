@@ -672,6 +672,27 @@ namespace TileDesk
             catch { return false; }
         }
 
+        /// <summary>
+        /// 通过 Windows Shell FO_MOVE 移动文件/文件夹（支持跨卷移动、公共桌面 UAC 提权与撤销栈）。
+        /// </summary>
+        public static bool ShellMove(IntPtr hwnd, string srcPath, string destPath)
+        {
+            try
+            {
+                var op = new SHFILEOPSTRUCT
+                {
+                    hwnd = hwnd,
+                    wFunc = 0x0001, // FO_MOVE
+                    pFrom = srcPath + "\0\0",
+                    pTo = destPath + "\0\0",
+                    fFlags = 0x0040 | 0x0010 | 0x0200 // ALLOWUNDO | NOCONFIRMATION | NOCONFIRMMKDIR
+                };
+                int r = SHFileOperation(ref op);
+                return r == 0 && !op.fAnyOperationsAborted;
+            }
+            catch { return false; }
+        }
+
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         private struct SHQUERYRBINFO
         {

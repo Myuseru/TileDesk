@@ -28,6 +28,15 @@ namespace TileDesk
         All = ~0
     }
 
+    /// <summary>虚拟磁贴分组持久化定义（纯配置驱动，绝不移动用户真实桌面文件）。</summary>
+    [DataContract]
+    public sealed class TileGroupConfig
+    {
+        [DataMember] public string id = "";
+        [DataMember] public string name = "新建分组";
+        [DataMember] public List<string> items = new List<string>();
+    }
+
     /// <summary>
     /// 用户配置。完全兼容 v3/v4 JSON 键名，并通过 [OnDeserializing] 修复缺失字段被归零的隐患。
     /// </summary>
@@ -123,6 +132,7 @@ namespace TileDesk
         [DataMember] public List<string> hidden = new List<string>();
         [DataMember] public List<string> extraFolders = new List<string>();
         [DataMember] public List<string> exclude = new List<string>();
+        [DataMember] public List<TileGroupConfig> groups = new List<TileGroupConfig>();
 
         /// <summary>
         /// 反序列化前先填入全部默认值：解决 DataContractJsonSerializer 跳过字段初始化器、
@@ -200,6 +210,7 @@ namespace TileDesk
             hidden = new List<string>();
             extraFolders = new List<string>();
             exclude = new List<string>();
+            groups = new List<TileGroupConfig>();
         }
 
         public void ResetVisualDefaultsKeepLayout()
@@ -209,6 +220,7 @@ namespace TileDesk
             var keepHidden = hidden ?? new List<string>();
             var keepExtra = extraFolders ?? new List<string>();
             var keepExclude = exclude ?? new List<string>();
+            var keepGroups = groups ?? new List<TileGroupConfig>();
             ApplyDefaults();
             configVersion = CurrentVersion;
             order = keepOrder;
@@ -216,6 +228,7 @@ namespace TileDesk
             hidden = keepHidden;
             extraFolders = keepExtra;
             exclude = keepExclude;
+            groups = keepGroups;
         }
 
         // ---------- 数据目录 ----------
@@ -392,6 +405,13 @@ namespace TileDesk
             if (exclude == null) exclude = new List<string>();
             if (order == null) order = new List<string>();
             if (positions == null) positions = new List<string>();
+            if (groups == null) groups = new List<TileGroupConfig>();
+            groups.RemoveAll(g => g == null || string.IsNullOrWhiteSpace(g.id) || g.items == null);
+            foreach (var g in groups)
+            {
+                if (string.IsNullOrWhiteSpace(g.name)) g.name = "新建分组";
+                g.items.RemoveAll(s => string.IsNullOrWhiteSpace(s));
+            }
             if (weatherCity == null) weatherCity = "";
             if (string.IsNullOrEmpty(fontFamily)) fontFamily = "Microsoft YaHei UI";
             if (string.IsNullOrEmpty(accentColor)) accentColor = "#4C9AFF";
@@ -508,8 +528,27 @@ namespace TileDesk
             Prop("autoStartWithWindows", Bool(c.autoStartWithWindows));
             Prop("hidden", Arr(c.hidden));
             Prop("extraFolders", Arr(c.extraFolders));
-            Prop("exclude", Arr(c.exclude), false);
+            Prop("exclude", Arr(c.exclude));
+            Prop("groups", ArrGroups(c.groups), false);
             sb.Append("}\n");
+            return sb.ToString();
+        }
+
+        private static string ArrGroups(List<TileGroupConfig> list)
+        {
+            if (list == null || list.Count == 0) return "[]";
+            var sb = new StringBuilder();
+            sb.Append("[\n");
+            for (int i = 0; i < list.Count; i++)
+            {
+                var g = list[i];
+                if (g == null) continue;
+                sb.Append("    { \"id\": ").Append(Str(g.id ?? ""))
+                  .Append(", \"name\": ").Append(Str(g.name ?? "新建分组"))
+                  .Append(", \"items\": ").Append(Arr(g.items))
+                  .Append(i + 1 < list.Count ? " },\n" : " }\n");
+            }
+            sb.Append("  ]");
             return sb.ToString();
         }
 

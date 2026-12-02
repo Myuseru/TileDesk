@@ -33,6 +33,7 @@ namespace TileDesk
 
         public static string PosKey(TileItem it)
         {
+            if (it == null) return "";
             try { return Path.GetFileName(it.Path); } catch { return it.Name ?? ""; }
         }
 
@@ -308,6 +309,47 @@ namespace TileDesk
             if (CellOwner.TryGetValue(CellKey(col, row), out int idx))
                 return (idx >= 0 && idx < CellCol.Length) ? idx : -1;
             return -1;
+        }
+
+        /// <summary>
+        /// 判定点是否落在某张卡片的“中心合并核心区”内（自动排列挤位时优先按当前视觉槽位命中）：
+        ///   · 目标为已有分组卡：中心 74%（四边各留 13%），从左右拖进文件夹更从容；
+        ///   · 目标为普通单卡：中心 64%（四边各留 18%），兼顾建组与边缘换位。
+        /// </summary>
+        public int CoreMergeTargetAt(Point pt, float scroll, int excludeIndex, IList<TileItem> items, int[] previewOrder = null)
+        {
+            if (items == null || items.Count == 0) return -1;
+
+            int idx = -1;
+            Rectangle r = Rectangle.Empty;
+
+            if (previewOrder != null && previewOrder.Length > 0 && Cols > 0)
+            {
+                int relX = pt.X - GridLeft;
+                int relY = pt.Y - GridTop + (int)Math.Round(scroll);
+                if (relX < 0 || relY < 0) return -1;
+                int cellX = CardW + GapPx, cellY = CardH + GapPx;
+                int col = relX / cellX, row = relY / cellY;
+                if (col < 0 || col >= Cols || relX - col * cellX > CardW || relY - row * cellY > CardH) return -1;
+                int slot = row * Cols + col;
+                if (slot < 0 || slot >= previewOrder.Length) return -1;
+                idx = previewOrder[slot];
+                if (idx < 0 || idx == excludeIndex || idx >= items.Count) return -1;
+                r = CellRect(col, row, scroll);
+            }
+            else
+            {
+                idx = IndexAt(pt, scroll);
+                if (idx < 0 || idx == excludeIndex || idx >= items.Count) return -1;
+                r = CardRect(idx, scroll);
+            }
+
+            if (r.IsEmpty) return -1;
+            float edgeRatio = items[idx] != null && items[idx].IsGroup ? 0.13f : 0.18f;
+            int mx = (int)Math.Round(r.Width * edgeRatio);
+            int my = (int)Math.Round(r.Height * edgeRatio);
+            Rectangle core = Rectangle.Inflate(r, -mx, -my);
+            return core.Contains(pt) ? idx : -1;
         }
 
         public void CellAt(Point pt, float scroll, Rectangle[] obs, out int col, out int row)

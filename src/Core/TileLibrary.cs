@@ -42,10 +42,18 @@ namespace TileDesk
         /// 获取图标并返回一个独立克隆位图（避免多线程并发读取同一 GDI+ Bitmap 引发 ObjectBusy 崩溃）。
         /// 磁盘 / Shell COM 提取在 Gdi.Lock 外执行，绝不阻塞 UI 线程渲染。
         /// </summary>
-        public static Bitmap GetCloned(string path, int size)
+        public static Bitmap GetCloned(string path, int size) => GetCached(path, size, thumbnailOnly: false);
+
+        /// <summary>
+        /// 调用 Windows Shell 缩略图引擎（SIIGBF.THUMBNAILONLY）提取图片缩略图，
+        /// 原生支持 WebP / HEIC / AVIF / RAW / 大图等系统已装解码器的所有格式。
+        /// </summary>
+        public static Bitmap GetThumbnailCloned(string path, int size) => GetCached(path, size, thumbnailOnly: true);
+
+        private static Bitmap GetCached(string path, int size, bool thumbnailOnly)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            string key = path + "|" + size;
+            string key = (thumbnailOnly ? "thumb|" : "ico|") + path + "|" + size;
 
             lock (cacheLock)
             {
@@ -59,7 +67,7 @@ namespace TileDesk
             }
 
             // 在锁外执行耗时的 Shell COM / 文件提取
-            Bitmap extracted = Extract(path, size);
+            Bitmap extracted = thumbnailOnly ? ExtractThumbnail(path, size) : Extract(path, size);
 
             lock (cacheLock)
             {
@@ -88,6 +96,30 @@ namespace TileDesk
                 if (hit == null) return null;
                 lock (Gdi.Lock) { return new Bitmap(hit); }
             }
+        }
+
+        private static Bitmap ExtractThumbnail(string path, int size)
+        {
+            IShellItemImageFactory factory = null;
+            IntPtr hbm = IntPtr.Zero;
+            try
+            {
+                Guid iid = IID_IShellItemImageFactory;
+                int hr = Native.SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out factory);
+                if (hr == 0 && factory != null)
+                {
+                    hr = factory.GetImage(new SIZE(size, size), SIIGBF.THUMBNAILONLY | SIIGBF.BIGGERSIZEOK, out hbm);
+                    if (hr == 0 && hbm != IntPtr.Zero)
+                        return FromHBitmap32(hbm);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hbm != IntPtr.Zero) Native.DeleteObject(hbm);
+                if (factory != null) { try { Marshal.ReleaseComObject(factory); } catch { } }
+            }
+            return null;
         }
 
         private static Bitmap Extract(string path, int size)

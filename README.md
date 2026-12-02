@@ -13,7 +13,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows)](https://github.com/Myuseru/TileDesk)
 [![Runtime](https://img.shields.io/badge/Runtime-.NET%20Framework%204.x-512BD4?style=flat-square)](https://github.com/Myuseru/TileDesk)
 [![Packaging](https://img.shields.io/badge/Build-Single%20EXE%20%3C%201MB-10B981?style=flat-square)](https://github.com/Myuseru/TileDesk/releases)
-[![Release](https://img.shields.io/badge/Version-v4.0.1%20Fluent%20Motion-8B5CF6?style=flat-square)](https://github.com/Myuseru/TileDesk/releases)
+[![Release](https://img.shields.io/badge/Version-v4.1.0%20Fluent%20Motion-8B5CF6?style=flat-square)](https://github.com/Myuseru/TileDesk/releases)
 
 零第三方依赖 · 单文件即开即用 · 原生 4K 丝滑物理动效 · 纯空闲 0% CPU
 
@@ -25,7 +25,8 @@
 
 ### 🪟 Windows 11 Fluent 材质与美学
 - **真实壁纸亚克力毛玻璃**：异步采样系统桌面壁纸并生成高质量模糊与饱和度增强层，配合可控噪点纹理与真实接触偏移双层投影，让每张磁贴自然融入桌面。
-- **游戏与软件高清竖版封面**：自动解析桌面快捷方式（`.lnk` / `.url`）、识别 Steam AppID 并缓存高清竖版海报，同时支持右键自定义本地封面或按 Steam AppID 拉取封面。
+- **游戏封面与图片缩略图**：自动解析桌面快捷方式（`.lnk` / `.url`）、识别 Steam AppID 并缓存高清竖版海报；图片文件（JPG / PNG / WebP / HEIC / AVIF 等，带 EXIF 方向自动校正）自动渲染高清缩略图，同时支持右键自定义本地封面或按 Steam AppID 拉取封面。
+- **桌面文件夹磁贴分组**：直接与真实桌面文件夹双向同步——拖拽一张卡片停在另一张卡片或文件夹中心即可合并建组 / 移入文件夹，闭合态展示干净通透的 **2×3 迷你缩略图网格**（含图片缩略图与游戏封面），单击弹出 Win11 原生亚克力浮窗，支持行内重命名、组内拖拽排序、拖出弹窗移回桌面、一键解散与资源管理器直达。
 - **纯 DWM 亚克力右键菜单**：无边框原生圆角、阴影与系统级 `TransientWindow` 亚克力模糊，支持完整键盘（`↑`/`↓`/`Enter`/`Esc`）与鼠标操作。
 - **通透亚克力设置中心**：6 大分类侧边导航、即时增量生效（改动参数零卡顿重绘）、支持实时主题色联动、内置柔光羽化哈基米叠底背景。
 
@@ -57,7 +58,8 @@
 |---|---|
 | **左键单击磁贴** | 播放水波纹与流光启动环并打开应用 / 文件夹 |
 | **右键单击磁贴** | 打开亚克力菜单（打开、所在位置、属性、自定义封面、Steam AppID 封面、隐藏、重命名、删除） |
-| **按住拖拽磁贴** | 自由排列模式下拖至任意空位或与目标卡互换；自动排列模式下平滑挤动排序；拖到右下角回收站即可删除 |
+| **按住拖拽磁贴** | 拖到另一张卡片/文件夹中心停留可合并建组或移入文件夹；边缘停留可自由换位或自动挤位排序；拖到右下角回收站即可删除 |
+| **单击分组文件夹** | 弹出 Win11 亚克力浮窗预览组内全部卡片（点击标题行内重命名、组内拖拽排序、拖出弹窗移回桌面） |
 | **鼠标滚轮** | 惯性平滑滚动磁贴墙 |
 | **`Ctrl` + 滚轮** | 实时无级缩放磁贴卡片尺寸 |
 | **屏幕右边缘左滑** | 快速唤起 Windows 11 通知中心（可在设置中开关） |
@@ -105,6 +107,7 @@ TileDesk/
     └── UI/
         ├── WpfHost.cs             # WPF 宿主、DWM 系统材质、Fluent 控件样式与内嵌资源加载
         ├── WpfMenu.cs             # 纯 DWM 实体命中 Win11 亚克力右键菜单
+        ├── GroupPopupWindow.cs    # Win11 亚克力文件夹分组展开浮窗（支持行内重命名与拖出移出）
         ├── SettingsWindow.cs      # 通透亚克力 6 分类现代设置中心
         └── InputDialogWpf.cs      # Fluent 亚克力文本输入弹窗
 ```

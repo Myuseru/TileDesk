@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 
 namespace TileDesk
@@ -12,11 +13,16 @@ namespace TileDesk
         // ---- 元数据 ----
         public string Name;
         public string Path;
-        public string Kind;          // lnk | url | exe | folder | file
+        public string Kind;          // lnk | url | exe | folder | file | group
         public string SteamId;
         public string IconSource;
         public DateTime Stamp;
         public string ArtPath;
+
+        // ---- 真实桌面文件夹分组（GroupMembers 非空即代表桌面文件夹卡片，拥有其子项位图所有权）----
+        public string GroupId;
+        public List<TileItem> GroupMembers;
+        public bool IsGroup => GroupMembers != null;
 
         // ---- 源素材 ----
         public Bitmap Icon;
@@ -44,6 +50,7 @@ namespace TileDesk
         public Spring1D HoverSpring = new Spring1D(0f, 360f, 0.78f);   // 0..1 悬停放大/上浮
         public Spring1D PressSpring = new Spring1D(0f, 520f, 0.82f);   // 0..1 按下微压回弹
         public Spring1D EnterSpring = new Spring1D(1f, 260f, 0.72f);   // 0..1 错峰弹入
+        public Spring1D MergeSpring = new Spring1D(0f, 380f, 0.72f);   // 0..1 拖拽停留合并目标弹性放大与光环
         public float EnterDelay;                                        // 错峰入场延迟（秒）
         public bool EnterStarted = true;
 
@@ -62,7 +69,7 @@ namespace TileDesk
         public float LaunchAnim;
 
         public bool IsAnimating =>
-            HoverSpring.IsActive || PressSpring.IsActive ||
+            HoverSpring.IsActive || PressSpring.IsActive || MergeSpring.IsActive ||
             (!EnterStarted || EnterSpring.IsActive) ||
             (PosSpringInit && PosSpring.IsActive) ||
             Ripple >= 0f || LaunchAnim > 0.001f;
@@ -85,6 +92,12 @@ namespace TileDesk
         public void Dispose()
         {
             DropCache();
+            if (GroupMembers != null)
+            {
+                foreach (var m in GroupMembers)
+                    try { m?.Dispose(); } catch { }
+                GroupMembers = null;
+            }
             lock (Gdi.Lock)
             {
                 if (Icon != null) { try { Icon.Dispose(); } catch { } Icon = null; }
@@ -119,6 +132,9 @@ namespace TileDesk
         private static string DefaultGlyph(string t)
         {
             if (string.IsNullOrEmpty(t)) return "";
+            if (t.Contains("展开分组")) return "\uE8B7";
+            if (t.Contains("解散分组")) return "\uE89F";
+            if (t.Contains("移出分组")) return "\uE89E";
             if (t.Contains("设置")) return "\uE713";
             if (t.Contains("刷新")) return "\uE72C";
             if (t.Contains("壁纸")) return "\uEB9F";

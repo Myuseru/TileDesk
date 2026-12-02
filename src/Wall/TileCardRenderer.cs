@@ -150,11 +150,24 @@ namespace TileDesk
                     try
                     {
                         g.SetClip(path, CombineMode.Intersect);
-                        if (it.Art != null) DrawCoverContent(g, cr, it, hover, cfg);
-                        else DrawAcrylicContent(g, cr, rad, it, sampleX - (int)(gw * 0.5f), sampleY - (int)(gh * 0.5f),
-                            hover, cfg, wallpaperBlur, winLeft, winTop);
-
-                        if (cfg.showLabels) DrawLabel(g, cr, it, false, 1f, lay.Scale);
+                        if (it.Art != null)
+                        {
+                            DrawCoverContent(g, cr, it, hover, cfg);
+                            if (cfg.showLabels) DrawLabel(g, cr, it, false, 1f, lay.Scale);
+                        }
+                        else if (it.IsGroup && it.GroupMembers != null && it.GroupMembers.Count > 0)
+                        {
+                            DrawAcrylicContent(g, cr, rad, it, sampleX - (int)(gw * 0.5f), sampleY - (int)(gh * 0.5f),
+                                hover, cfg, wallpaperBlur, winLeft, winTop);
+                            DrawGroupGridContent(g, cr, rad, it, cfg.showLabels, lay.Scale);
+                            if (cfg.showLabels) DrawLabel(g, cr, it, false, 1f, lay.Scale);
+                        }
+                        else
+                        {
+                            DrawAcrylicContent(g, cr, rad, it, sampleX - (int)(gw * 0.5f), sampleY - (int)(gh * 0.5f),
+                                hover, cfg, wallpaperBlur, winLeft, winTop);
+                            if (cfg.showLabels) DrawLabel(g, cr, it, false, 1f, lay.Scale);
+                        }
                     }
                     finally { g.Restore(st); }
                 }
@@ -257,10 +270,88 @@ namespace TileDesk
 
             if (hover) MaterialEngine.PaintHoverWash(g, cr, rad, 12);
 
-            if (it.Icon != null)
+            bool hasGroupPreview = it.IsGroup && it.GroupMembers != null && it.GroupMembers.Count > 0;
+            if (!hasGroupPreview && it.Icon != null)
             {
                 float size = Math.Min(cr.Width, cr.Height) * 0.44f;
                 g.DrawImage(it.Icon, new RectangleF(cx - size * 0.5f, cy - size * 0.5f, size, size));
+            }
+        }
+
+        /// <summary>绘制闭合态分组卡片的 2×3 迷你缩略网格（无内部暗影，非常显名称时铺满整卡留出更多呼吸空间）。</summary>
+        private void DrawGroupGridContent(Graphics g, RectangleF cr, float rad, TileItem group, bool reserveLabel, float scale)
+        {
+            var members = group.GroupMembers;
+            if (members == null || members.Count == 0) return;
+
+            float padX = cr.Width * 0.085f;
+            float padTop = cr.Height * 0.062f;
+            float padBottom = reserveLabel ? cr.Height * 0.19f : padTop;
+            float areaW = Math.Max(12f, cr.Width - padX * 2f);
+            float areaH = Math.Max(12f, cr.Height - padTop - padBottom);
+
+            const int cols = 2, rows = 3;
+            float gapX = Math.Max(3f, cr.Width * 0.055f);
+            float gapY = Math.Max(3f, cr.Height * 0.036f);
+            float cellW = (areaW - gapX * (cols - 1)) / cols;
+            float cellH = (areaH - gapY * (rows - 1)) / rows;
+            float subRad = Math.Max(3f, Math.Min(cellW, cellH) * 0.16f);
+
+            int total = members.Count;
+            int showCount = Math.Min(6, total);
+            int overflow = total > 6 ? (total - 5) : 0; // 第 6 格展示 +N（包含第 6 项及后续）
+
+            for (int i = 0; i < showCount; i++)
+            {
+                int c = i % cols, r = i / cols;
+                var sr = new RectangleF(
+                    cr.X + padX + c * (cellW + gapX),
+                    cr.Y + padTop + r * (cellH + gapY),
+                    cellW, cellH);
+                TileItem m = members[i];
+
+                using (GraphicsPath sp = Shapes.Round(sr, subRad))
+                {
+                    GraphicsState st = g.Save();
+                    try
+                    {
+                        g.SetClip(sp, CombineMode.Intersect);
+                        if (m != null && m.Art != null)
+                        {
+                            using (var ia = new ImageAttributes())
+                            {
+                                ia.SetWrapMode(WrapMode.TileFlipXY);
+                                DrawCoverImage(g, m.Art, sr, ia, 0.06f);
+                            }
+                        }
+                        else if (m != null && m.Icon != null)
+                        {
+                            float isz = Math.Min(sr.Width, sr.Height) * 0.72f;
+                            g.DrawImage(m.Icon, new RectangleF(
+                                sr.X + (sr.Width - isz) * 0.5f,
+                                sr.Y + (sr.Height - isz) * 0.5f, isz, isz));
+                        }
+
+                        // 超出 6 项时在第 6 格叠加简洁半透明 +N 计数徽标
+                        if (i == 5 && overflow > 0)
+                        {
+                            using (var dim = new SolidBrush(Color.FromArgb(148, 22, 24, 32)))
+                                g.FillRectangle(dim, sr);
+                            using (var nf = new Font(fontCardFamily.Length > 0 ? fontCardFamily : "Microsoft YaHei UI",
+                                Math.Max(10f, cellW * 0.34f), FontStyle.Bold, GraphicsUnit.Pixel))
+                            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                            using (var wb = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
+                                g.DrawString("+" + overflow, nf, wb, sr, sf);
+                        }
+                    }
+                    finally { g.Restore(st); }
+
+                    if (m != null && (m.Art != null || (i == 5 && overflow > 0)))
+                    {
+                        using (var pen = new Pen(Color.FromArgb(36, 255, 255, 255), Math.Max(0.75f, 0.8f * scale)))
+                            g.DrawPath(pen, sp);
+                    }
+                }
             }
         }
 
@@ -302,12 +393,14 @@ namespace TileDesk
             float hov = it.HoverSpring.Value;
             float hovClamped = Ease.Clamp01(hov);
             float press = Ease.Clamp01(it.PressSpring.Value);
+            float merge = Ease.Clamp01(it.MergeSpring.Value);
 
-            // 组合缩放：入场 0.86->1 + 悬停弹簧放大（允许微过冲） - 按下回缩 + 启动脉冲
+            // 组合缩放：入场 0.86->1 + 悬停弹簧放大 - 按下回缩 + 启动脉冲 + 拖拽合并目标鼓起反馈
             float enterScale = 0.86f + 0.14f * it.EnterSpring.Value;
             float pressScale = 1f - 0.045f * press;
             float launchScale = 1f + 0.055f * (float)Math.Sin(it.LaunchAnim * Math.PI);
-            float totalScale = enterScale * pressScale * launchScale;
+            float mergeScale = 1f + 0.068f * it.MergeSpring.Value;
+            float totalScale = enterScale * pressScale * launchScale * mergeScale;
 
             // 组合纵向位移：入场上浮 18px + 悬停上浮 + 按下微沉
             float dy = (1f - it.EnterSpring.Value) * (18f * lay.Scale)
@@ -365,7 +458,8 @@ namespace TileDesk
             bool needSel = isSelected && hovClamped < 0.5f;
             bool needRipple = it.Ripple >= 0f && it.Ripple < 1f;
             bool needLaunch = it.LaunchAnim > 0.01f;
-            if (!needSpec && !needHoverLabel && !needSel && !needRipple && !needLaunch) return;
+            bool needMergeRing = merge > 0.02f;
+            if (!needSpec && !needHoverLabel && !needSel && !needRipple && !needLaunch && !needMergeRing) return;
 
             Graphics g = surface.G;
             gdiPlusDirty = true;
@@ -462,6 +556,18 @@ namespace TileDesk
                 }
                 Shapes.FillRounded(g, liveCr, liveRad, Color.FromArgb((int)(56 * it.LaunchAnim), accent));
             }
+
+            // 8) 拖拽停留合并目标双层发光呼吸光环（明确提示“松手即建组 / 加入分组”）
+            if (needMergeRing)
+            {
+                float padOut = 5.5f * lay.Scale * merge;
+                var outer = RectangleF.Inflate(liveCr, padOut, padOut);
+                Shapes.FillRounded(g, liveCr, liveRad, Color.FromArgb((int)(42 * merge), accent));
+                Shapes.StrokeRounded(g, outer, liveRad + padOut,
+                    Color.FromArgb((int)(120 * merge), accent), Math.Max(2.2f, 3.6f * lay.Scale));
+                Shapes.StrokeRounded(g, liveCr, liveRad,
+                    Color.FromArgb((int)(240 * merge), ColorUtils.Lerp(accent, Color.White, 0.35f)), Math.Max(1.6f, 2.2f * lay.Scale));
+            }
         }
 
         /// <summary>
@@ -554,13 +660,21 @@ namespace TileDesk
                             using (var wb = new SolidBrush(Color.FromArgb(14, 255, 255, 255)))
                                 g.FillRectangle(wb, cr);
 
-                            if (it.Icon != null)
+                            if (it.IsGroup && it.GroupMembers != null && it.GroupMembers.Count > 0)
                             {
-                                float isz = Math.Min(cr.Width, cr.Height) * 0.44f;
-                                g.DrawImage(it.Icon, new RectangleF(cx - isz * 0.5f, cy - isz * 0.5f, isz, isz));
+                                DrawGroupGridContent(g, cr, radPx, it, cfg.showLabels, lay.Scale);
+                                if (cfg.showLabels) DrawLabel(g, cr, it, false, 1f, lay.Scale);
                             }
+                            else
+                            {
+                                if (it.Icon != null)
+                                {
+                                    float isz = Math.Min(cr.Width, cr.Height) * 0.44f;
+                                    g.DrawImage(it.Icon, new RectangleF(cx - isz * 0.5f, cy - isz * 0.5f, isz, isz));
+                                }
 
-                            if (cfg.showLabels) DrawLabel(g, cr, it, false, 1f, lay.Scale);
+                                if (cfg.showLabels) DrawLabel(g, cr, it, false, 1f, lay.Scale);
+                            }
                         }
 
                         if (overTrash)
@@ -826,21 +940,63 @@ namespace TileDesk
                     using (var ms = new MemoryStream(bytes))
                     using (Image img = Image.FromStream(ms, false, false))
                     {
+                        ApplyExifOrientation(img);
                         int wantW = Math.Max(180, (int)(cardW * 1.4));
-                        int w = img.Width <= wantW ? img.Width : wantW;
-                        int h = img.Width <= wantW ? img.Height : Math.Max(180, (int)Math.Round(img.Height * (double)wantW / img.Width));
-                        var dst = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                        int maxEdge = Math.Max(wantW * 2, 360);
+                        int w = img.Width, h = img.Height;
+                        if (w > wantW && w >= h)
+                        {
+                            h = Math.Max(1, (int)Math.Round(h * (double)wantW / w));
+                            w = wantW;
+                        }
+                        else if (h > maxEdge)
+                        {
+                            w = Math.Max(1, (int)Math.Round(w * (double)maxEdge / h));
+                            h = maxEdge;
+                        }
+                        else if (w > wantW)
+                        {
+                            h = Math.Max(1, (int)Math.Round(h * (double)wantW / w));
+                            w = wantW;
+                        }
+
+                        var dst = new Bitmap(Math.Max(1, w), Math.Max(1, h), PixelFormat.Format32bppPArgb);
                         using (var g = Graphics.FromImage(dst))
                         {
                             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                            g.DrawImage(img, 0, 0, w, h);
+                            g.DrawImage(img, 0, 0, dst.Width, dst.Height);
                         }
                         return dst;
                     }
                 }
             }
             catch { return null; }
+        }
+
+        private static void ApplyExifOrientation(Image img)
+        {
+            const int exifOrientationId = 0x0112;
+            try
+            {
+                if (Array.IndexOf(img.PropertyIdList, exifOrientationId) < 0) return;
+                var prop = img.GetPropertyItem(exifOrientationId);
+                if (prop == null || prop.Value == null || prop.Value.Length < 2) return;
+                ushort ori = BitConverter.ToUInt16(prop.Value, 0);
+                RotateFlipType rf = RotateFlipType.RotateNoneFlipNone;
+                switch (ori)
+                {
+                    case 2: rf = RotateFlipType.RotateNoneFlipX; break;
+                    case 3: rf = RotateFlipType.Rotate180FlipNone; break;
+                    case 4: rf = RotateFlipType.Rotate180FlipX; break;
+                    case 5: rf = RotateFlipType.Rotate90FlipX; break;
+                    case 6: rf = RotateFlipType.Rotate90FlipNone; break;
+                    case 7: rf = RotateFlipType.Rotate270FlipX; break;
+                    case 8: rf = RotateFlipType.Rotate270FlipNone; break;
+                }
+                if (rf != RotateFlipType.RotateNoneFlipNone) img.RotateFlip(rf);
+            }
+            catch { }
         }
 
         public static Bitmap CropHeaderToPortrait(string path)
