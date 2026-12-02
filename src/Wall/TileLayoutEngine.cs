@@ -312,11 +312,13 @@ namespace TileDesk
         }
 
         /// <summary>
-        /// 判定点是否落在某张卡片的“中心合并核心区”内（自动排列挤位时优先按当前视觉槽位命中）：
+        /// 判定点是否落在某张卡片的“中心合并核心区”内（自动排列与自由排列均严格按当前视觉槽位命中，
+        /// 绝不对已换位让出的原空框误触发回吸合并）：
         ///   · 目标为已有分组卡：中心 74%（四边各留 13%），从左右拖进文件夹更从容；
         ///   · 目标为普通单卡：中心 64%（四边各留 18%），兼顾建组与边缘换位。
         /// </summary>
-        public int CoreMergeTargetAt(Point pt, float scroll, int excludeIndex, IList<TileItem> items, int[] previewOrder = null)
+        public int CoreMergeTargetAt(Point pt, float scroll, int excludeIndex, IList<TileItem> items,
+            int[] previewOrder = null, int swappedIndex = -1, int swapToCol = -1, int swapToRow = -1)
         {
             if (items == null || items.Count == 0) return -1;
 
@@ -339,9 +341,26 @@ namespace TileDesk
             }
             else
             {
-                idx = IndexAt(pt, scroll);
-                if (idx < 0 || idx == excludeIndex || idx >= items.Count) return -1;
-                r = CardRect(idx, scroll);
+                // 自由排列：若已有卡片换位让出原格（swappedIndex >= 0），原格现为落位虚线框，
+                // 绝不把原格当作 swappedIndex 来触发回吸合并；仅在 swappedIndex 当前让位后的新格命中它。
+                if (swappedIndex >= 0 && swappedIndex != excludeIndex && swappedIndex < items.Count &&
+                    swapToCol >= 0 && swapToRow >= 0)
+                {
+                    Rectangle movedR = CellRect(swapToCol, swapToRow, scroll);
+                    if (movedR.Contains(pt))
+                    {
+                        idx = swappedIndex;
+                        r = movedR;
+                    }
+                }
+
+                if (idx < 0)
+                {
+                    int hit = IndexAt(pt, scroll);
+                    if (hit < 0 || hit == excludeIndex || hit == swappedIndex || hit >= items.Count) return -1;
+                    idx = hit;
+                    r = CardRect(idx, scroll);
+                }
             }
 
             if (r.IsEmpty) return -1;

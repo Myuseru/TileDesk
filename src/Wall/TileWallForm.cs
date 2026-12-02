@@ -57,7 +57,7 @@ namespace TileDesk
         private int dropIndex = -1, dropCol = -1, dropRow = -1;
         private int pendDropCol = -2, pendDropRow = -2, pendDropIndex = -2;
         private int dropDwellStart, dragFromCol = -1, dragFromRow = -1, freeSwapIndex = -1;
-        private int mergeCandidate = -1, mergeTarget = -1, mergeDwellStart, dragHoverCard = -1;
+        private int mergeCandidate = -1, mergeTarget = -1, mergeDwellStart, dragHoverCard = -1, swapLockedCard = -1;
         private Rectangle lastDropOutline = Rectangle.Empty;
         private const int DropDwellEmptyMs = 70;
         private const int SwapDwellMs = 300;
@@ -1984,6 +1984,7 @@ namespace TileDesk
             mergeCandidate = -1;
             mergeTarget = -1;
             dragHoverCard = -1;
+            swapLockedCard = -1;
             mergeDwellStart = Clock.NowMs;
 
             if (cfg.autoArrange)
@@ -2022,7 +2023,7 @@ namespace TileDesk
 
         /// <summary>
         /// 判定拖拽中心合并候选：单卡停在已有分组中心 74% 区满 120ms、或普通卡中心 64% 区满 240ms 即亮起合并光环；
-        /// 若移出核心区则取消合并，并要求在边缘停留满 260ms 才触发换位/挤位，避免从左右拖入文件夹时提前换位。
+        /// 若某张目标卡已触发换位/挤位（swapLockedCard），则不再对其判定分组动作，直至光标完全移开该卡片或切换到别的卡片后才重新判定。
         /// </summary>
         private void UpdateMergeCandidate(List<TileItem> snap, Point pt)
         {
@@ -2033,7 +2034,26 @@ namespace TileDesk
                 return;
             }
 
-            int mc = lay.CoreMergeTargetAt(pt, scroll, dragIndex, snap, cfg.autoArrange ? dragPreview : null);
+            int mc = cfg.autoArrange
+                ? lay.CoreMergeTargetAt(pt, scroll, dragIndex, snap, dragPreview)
+                : lay.CoreMergeTargetAt(pt, scroll, dragIndex, snap, null, freeSwapIndex, dragFromCol, dragFromRow);
+
+            // 若目标卡已通过换位等待时间进入换位态，持续免疫该卡的分组判定，
+            // 直到光标完全离开该卡（含其原格与换位后的视觉格）或切到另一张卡片后才重新判定
+            if (swapLockedCard >= 0)
+            {
+                if (mc == swapLockedCard)
+                {
+                    mergeCandidate = -1;
+                    mergeTarget = -1;
+                    return;
+                }
+                if (!PointNearCard(pt, swapLockedCard))
+                {
+                    swapLockedCard = -1;
+                }
+            }
+
             if (mc < 0 || mc >= snap.Count)
             {
                 mergeCandidate = -1;
@@ -2055,6 +2075,29 @@ namespace TileDesk
             }
         }
 
+        /// <summary>判断光标是否仍在指定卡片的原静态格或当前换位/挤位后的视觉格范围内。</summary>
+        private bool PointNearCard(Point pt, int idx)
+        {
+            if (idx < 0) return false;
+            Rectangle origR = lay.CardRect(idx, scroll);
+            if (!origR.IsEmpty && origR.Contains(pt)) return true;
+            if (cfg.autoArrange && dragPreview != null)
+            {
+                int slot = Array.IndexOf(dragPreview, idx);
+                if (slot >= 0 && lay.Cols > 0)
+                {
+                    Rectangle visR = lay.CellRect(slot % lay.Cols, slot / lay.Cols, scroll);
+                    if (!visR.IsEmpty && visR.Contains(pt)) return true;
+                }
+            }
+            else if (!cfg.autoArrange && idx == freeSwapIndex && dragFromCol >= 0 && dragFromRow >= 0)
+            {
+                Rectangle visR = lay.CellRect(dragFromCol, dragFromRow, scroll);
+                if (!visR.IsEmpty && visR.Contains(pt)) return true;
+            }
+            return false;
+        }
+
         private void ApplyPendingDrop(bool force)
         {
             if (!dragging) return;
@@ -2071,7 +2114,10 @@ namespace TileDesk
                 bool swapOk = force || Clock.Passed(dropDwellStart, SwapDwellMs);
                 if (swapOk)
                 {
+                    int prevDrop = dropIndex;
                     if (pendDropIndex >= 0) dropIndex = pendDropIndex;
+                    if (!force && dropIndex != prevDrop && dragHoverCard >= 0 && dragHoverCard != dragIndex)
+                        swapLockedCard = dragHoverCard;
                     RebuildDragPreview();
                 }
             }
@@ -2088,6 +2134,8 @@ namespace TileDesk
                     if (pendDropCol >= 0) { dropCol = pendDropCol; dropRow = pendDropRow; }
                     freeSwapIndex = (dropCol >= 0 && lay.CellOwner.TryGetValue(TileLayoutEngine.CellKey(dropCol, dropRow), out int curOwn) &&
                                      curOwn != dragIndex) ? curOwn : -1;
+                    if (!force && freeSwapIndex >= 0)
+                        swapLockedCard = freeSwapIndex;
                 }
                 else if (hasOccupant)
                 {
@@ -2178,7 +2226,7 @@ namespace TileDesk
 
             dragging = false; dragIndex = -1; dropIndex = -1; dragPreview = null;
             dropCol = -1; dropRow = -1; freeSwapIndex = -1;
-            mergeCandidate = -1; mergeTarget = -1; dragHoverCard = -1;
+            mergeCandidate = -1; mergeTarget = -1; dragHoverCard = -1; swapLockedCard = -1;
             pressCandidate = false; pressIndex = -1;
             Cursor = Cursors.Default;
             try { Native.ReleaseCapture(); } catch { }
