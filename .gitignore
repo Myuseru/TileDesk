@@ -1,0 +1,12 @@
+build/
+dist/
+bin/
+obj/
+*.log
+*.log.*
+*.bak
+*.user
+*.suo
+.vs/
+Thumbs.db
+desktop.ini
