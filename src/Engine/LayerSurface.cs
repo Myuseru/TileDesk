@@ -333,7 +333,21 @@ namespace TileDesk
                     }
                 }
 
-                Native.UpdateLayeredWindowIndirect(hwnd, ref info);
+                if (!Native.UpdateLayeredWindowIndirect(hwnd, ref info))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    // 局部 prcDirty 失败时自动退回整窗提交，防止 DWM 切屏/解锁后分层画面变全透明
+                    if (info.prcDirty != IntPtr.Zero)
+                    {
+                        info.prcDirty = IntPtr.Zero;
+                        if (!Native.UpdateLayeredWindowIndirect(hwnd, ref info))
+                            Config.LogEvent($"UpdateLayeredWindowIndirect 失败 err={err}/{Marshal.GetLastWin32Error()} size={Width}x{Height} alpha={alpha}");
+                    }
+                    else
+                    {
+                        Config.LogEvent($"UpdateLayeredWindowIndirect 失败 err={err} size={Width}x{Height} alpha={alpha}");
+                    }
+                }
             }
             catch (Exception ex) { Config.Log("上传分层画面失败: " + ex.Message); }
             finally { Native.ReleaseDC(IntPtr.Zero, screenDc); }

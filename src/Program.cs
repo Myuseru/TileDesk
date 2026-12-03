@@ -67,16 +67,16 @@ namespace TileDesk
                 }
                 catch { }
 
-                Application.ThreadException += (s, e) => Config.Log("UI 异常: " + e.Exception);
-                AppDomain.CurrentDomain.UnhandledException += (s, e) => Config.Log("未处理异常: " + e.ExceptionObject);
+                Application.ThreadException += (s, e) => Config.LogEvent("UI 异常: " + e.Exception);
+                AppDomain.CurrentDomain.UnhandledException += (s, e) => Config.LogEvent("未处理异常: " + e.ExceptionObject);
 
                 Config cfg = Config.Load();
                 if (modeOverride != null) cfg.windowMode = modeOverride;
                 AudioSpectrum.FallSec = (float)Math.Max(0.03, cfg.spectrumFall);
                 if (cfg.showSpectrum) { try { AudioSpectrum.Start(); } catch { } }
 
-                Config.Log($"=== TileDesk v{AppVersion.Text} ({AppVersion.Codename}) 启动 === windowed={windowed} mode={cfg.windowMode} UI_TID={Native.GetCurrentThreadId()}");
-                Config.Log("环境: " + Native.DescribeEnvironment());
+                Config.LogEvent($"=== TileDesk v{AppVersion.Text} ({AppVersion.Codename}) 启动 === windowed={windowed} mode={cfg.windowMode} UI_TID={Native.GetCurrentThreadId()}");
+                Config.LogEvent("环境: " + Native.DescribeEnvironment());
                 Config.Log("数据目录: " + Config.DataDir);
 
                 using (var form = new TileWallForm(cfg, windowed))
@@ -87,11 +87,11 @@ namespace TileDesk
 
                 AudioSpectrum.Stop();
                 WpfHost.ShutdownIfCreated();
-                Config.Log("=== TileDesk 正常退出 ===");
+                Config.LogEvent("=== TileDesk 正常退出 ===");
             }
             catch (Exception ex)
             {
-                Config.Log("致命错误: " + ex);
+                Config.LogEvent("致命错误: " + ex);
                 MessageBox.Show(ex.ToString(), "TileDesk 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally

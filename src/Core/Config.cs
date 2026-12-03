@@ -601,6 +601,14 @@ namespace TileDesk
         public static void Log(string message)
         {
             if (!Verbose) return;
+            WriteLogLine(message);
+        }
+
+        /// <summary>始终记录关键生命周期、异常与自愈事件（不受 verboseLog 关闭影响，受 1MB 自动轮转保护）。</summary>
+        public static void LogEvent(string message) => WriteLogLine(message);
+
+        private static void WriteLogLine(string message)
+        {
             try
             {
                 lock (logLock)

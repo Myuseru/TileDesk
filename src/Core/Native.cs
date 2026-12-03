@@ -116,6 +116,7 @@ namespace TileDesk
         public const uint WM_SPAWN_WORKER = 0x052C;
         public const uint SMTO_ABORTIFHUNG = 0x0002;
         public const uint GW_HWNDNEXT = 2;
+        public const uint GW_HWNDPREV = 3;
 
         public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);

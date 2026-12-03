@@ -13,7 +13,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows)](https://github.com/Myuseru/TileDesk)
 [![Runtime](https://img.shields.io/badge/Runtime-.NET%20Framework%204.x-512BD4?style=flat-square)](https://github.com/Myuseru/TileDesk)
 [![Packaging](https://img.shields.io/badge/Build-Single%20EXE%20%3C%201MB-10B981?style=flat-square)](https://github.com/Myuseru/TileDesk/releases)
-[![Release](https://img.shields.io/badge/Version-v4.1.1%20Fluent%20Motion-8B5CF6?style=flat-square)](https://github.com/Myuseru/TileDesk/releases)
+[![Release](https://img.shields.io/badge/Version-v4.1.2%20Fluent%20Motion-8B5CF6?style=flat-square)](https://github.com/Myuseru/TileDesk/releases)
 
 零第三方依赖 · 单文件即开即用 · 原生 4K 丝滑物理动效 · 纯空闲 0% CPU
 

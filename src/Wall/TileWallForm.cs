@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace TileDesk
 {
@@ -106,6 +107,8 @@ namespace TileDesk
 
         // ---- 窗口层级与外部组件 ----
         private bool stickBottom = true;
+        private bool placingZOrder;
+        private bool sysEventsHooked;
         private IntPtr desktopParent = IntPtr.Zero;
         private int pinRetries;
         private int demoHover = -1;
@@ -220,6 +223,7 @@ namespace TileDesk
             StartLoad();
             SetupWatchers();
             SetupWallpaperWatcher();
+            HookSystemEvents();
         }
 
         protected override void OnShown(EventArgs e)
@@ -951,6 +955,7 @@ namespace TileDesk
             }
 
             // 5) 空闲整体淡出（纯恒定 Alpha 通道提交，零像素重画）
+            float prevFade = fadeLevel;
             if (Math.Abs(fadeLevel - fadeTarget) > 0.0015f)
             {
                 fadeLevel = Ease.Toward(fadeLevel, fadeTarget, 1f / FadeSec * 2.4f, dt);
@@ -958,6 +963,8 @@ namespace TileDesk
                 fadeChanged = true;
             }
             else if (fadeLevel != fadeTarget) { fadeLevel = fadeTarget; fadeChanged = true; }
+            if (prevFade < FadeDead && fadeLevel >= FadeDead && !windowed && stickBottom)
+                KeepAboveDesktop();
 
             // 5.5) 壁纸幻灯片 60fps 同步交叉渐变推进（渐变完成立刻释放全部旧壁纸 DIB 零残留）
             if (wpCrossfade < 1f)
@@ -984,7 +991,8 @@ namespace TileDesk
             else if (fadeChanged)
             {
                 long p0 = Stopwatch.GetTimestamp();
-                surface.Present(Handle, Left, Top, FadePresentRegion(), fadeLevel);
+                // 恒定 Alpha 变化时使用整窗提交（IntPtr.Zero），避免切屏/缓存变动后局部 prcDirty 漏刷导致全透明
+                surface.Present(Handle, Left, Top, Rectangle.Empty, fadeLevel);
                 perf.Fade((Stopwatch.GetTimestamp() - p0) * 1000.0 / Stopwatch.Frequency);
                 perf.Tick();
             }
@@ -1168,26 +1176,6 @@ namespace TileDesk
                 renderer.DrawRoundButton(g, lay.CtrlRect, Ease.Clamp01(ctrlHover.Value), Ease.Clamp01(ctrlPress.Value),
                     "\uE713", false, rot, false, accent, scale);
             }
-        }
-
-        private Rectangle FadePresentRegion()
-        {
-            if (dragging || wallHidden) return Rectangle.Empty;
-            List<TileItem> snap;
-            lock (dataLock) snap = view;
-            Rectangle r = Rectangle.Empty;
-            for (int i = 0; i < snap.Count; i++)
-            {
-                if (snap[i]?.CacheNormal == null) continue;
-                Rectangle b = AnimatedTileBounds(snap[i], i);
-                if (b.Bottom < 0 || b.Top > ClientSize.Height) continue;
-                r = r.IsEmpty ? b : Rectangle.Union(r, b);
-            }
-            if (!lay.TrashRect.IsEmpty) r = r.IsEmpty ? lay.TrashRect : Rectangle.Union(r, Rectangle.Inflate(lay.TrashRect, 12, 12));
-            if (cfg.showControlButton && !lay.CtrlRect.IsEmpty)
-                r = r.IsEmpty ? lay.CtrlRect : Rectangle.Union(r, Rectangle.Inflate(lay.CtrlRect, 12, 12));
-            r.Intersect(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height));
-            return (r.Width > 0 && r.Height > 0) ? r : Rectangle.Empty;
         }
 
         // ================================================================
@@ -2904,36 +2892,87 @@ namespace TileDesk
             IntPtr di = (deskInfo != null && !deskInfo.IsDisposed && deskInfo.IsHandleCreated) ? deskInfo.Handle : IntPtr.Zero;
             IntPtr sp = (specWindow != null && !specWindow.IsDisposed && specWindow.IsHandleCreated) ? specWindow.Handle : IntPtr.Zero;
 
-            // 先统一沉到底，再建立：浮层（播放器/信息条/频谱） -> 磁贴墙 -> 全部桌面壳层（Progman + 顶层 WorkerW）
-            Native.SetWindowPos(Handle, Native.HWND_BOTTOM, 0, 0, 0, 0, flags);
-            if (sp != IntPtr.Zero) Native.SetWindowPos(sp, Native.HWND_BOTTOM, 0, 0, 0, 0, flags);
-            if (np != IntPtr.Zero) Native.SetWindowPos(np, Native.HWND_BOTTOM, 0, 0, 0, 0, flags);
-            if (di != IntPtr.Zero) Native.SetWindowPos(di, Native.HWND_BOTTOM, 0, 0, 0, 0, flags);
-
-            if (sp != IntPtr.Zero) Native.SetWindowPos(Handle, sp, 0, 0, 0, 0, flags);
-            if (np != IntPtr.Zero) Native.SetWindowPos(Handle, np, 0, 0, 0, 0, flags);
-            if (di != IntPtr.Zero) Native.SetWindowPos(Handle, di, 0, 0, 0, 0, flags);
-
-            // 把所有桌面壳层窗口（包括 0x052C 分裂出的顶层 WorkerW 与 Progman）全部压到磁贴墙下方
-            IntPtr anchor = Handle;
-            for (int i = 0; i < shells.Length; i++)
+            // 找出全部桌面壳层窗口（Progman / 顶层 WorkerW）中 Z 序最靠前的 topShell
+            IntPtr topShell = IntPtr.Zero;
+            Native.EnumWindows((h, lp) =>
             {
-                if (shells[i] == IntPtr.Zero || shells[i] == Handle) continue;
-                Native.SetWindowPos(shells[i], anchor, 0, 0, 0, 0, flags);
-                anchor = shells[i];
+                for (int i = 0; i < shells.Length; i++)
+                {
+                    if (h == shells[i]) { topShell = h; return false; }
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (topShell == IntPtr.Zero) topShell = shells[0];
+
+            // 沿 GW_HWNDPREV 向上寻找紧贴 topShell 正上方、且不属于本进程且非 Topmost 的窗口 aboveAnchor：
+            // 将本进程窗口链 [di, np, sp, Handle] 直接插在 aboveAnchor 正下方（即 topShell 正上方）。
+            // 全程仅重排本进程自有窗口的 Z 序，永不依赖跨进程操作 explorer.exe 的 Progman，彻底根治掉到壁纸后面的问题！
+            IntPtr aboveAnchor = IntPtr.Zero;
+            IntPtr cur = Native.GetWindow(topShell, Native.GW_HWNDPREV);
+            for (int guard = 0; guard < 200 && cur != IntPtr.Zero; guard++)
+            {
+                if (cur != Handle && cur != di && cur != np && cur != sp)
+                {
+                    int ex = Native.GetWindowLong(cur, Native.GWL_EXSTYLE);
+                    if ((ex & Native.WS_EX_TOPMOST) == 0)
+                    {
+                        aboveAnchor = cur;
+                        break;
+                    }
+                }
+                cur = Native.GetWindow(cur, Native.GW_HWNDPREV);
             }
+
+            var ownChain = new List<IntPtr>(4);
+            if (di != IntPtr.Zero) ownChain.Add(di);
+            if (np != IntPtr.Zero) ownChain.Add(np);
+            if (sp != IntPtr.Zero) ownChain.Add(sp);
+            ownChain.Add(Handle);
+
+            placingZOrder = true;
+            try
+            {
+                IntPtr prev = aboveAnchor != IntPtr.Zero ? aboveAnchor : Native.HWND_NOTOPMOST;
+                for (int i = 0; i < ownChain.Count; i++)
+                {
+                    Native.SetWindowPos(ownChain[i], prev, 0, 0, 0, 0, flags);
+                    prev = ownChain[i];
+                }
+            }
+            finally { placingZOrder = false; }
         }
 
         private void KeepAboveDesktop()
         {
             if (windowed || !stickBottom) return;
+
+            // 自愈 1：防止意外被系统隐藏或工作区尺寸切屏失同步
+            if (!Visible)
+            {
+                Config.LogEvent("自愈: 检测到磁贴墙 Visible=False，已强制恢复显示");
+                Visible = true;
+                MarkDirtyAll();
+                Wake(300);
+            }
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            if (wa.Width >= 200 && wa.Height >= 200 && Bounds != wa)
+            {
+                Config.LogEvent($"自愈: 工作区变化 {Bounds.Width}x{Bounds.Height} -> {wa.Width}x{wa.Height}");
+                Bounds = wa;
+                RecomputeMetrics(true);
+                acrylicDirty = true;
+                EnsureAcrylic(false);
+                MarkDirtyAll();
+                Wake(400);
+            }
+
             IntPtr[] shells = DesktopHost.FindDesktopShellWindows();
             if (shells.Length == 0) return;
 
-            // 检查是否所有桌面壳层窗口都在 Handle 之后（即 Handle 在所有壁纸/桌面层之上）
+            // 自愈 2：检查是否所有桌面壳层窗口都在 Handle 之后（即 Handle 稳居所有壁纸/桌面层之上）
             int foundBelow = 0;
             IntPtr h = Native.GetWindow(Handle, Native.GW_HWNDNEXT);
-            for (int i = 0; i < 80 && h != IntPtr.Zero; i++)
+            for (int i = 0; i < 500 && h != IntPtr.Zero; i++)
             {
                 for (int k = 0; k < shells.Length; k++)
                 {
@@ -2942,7 +2981,80 @@ namespace TileDesk
                 if (foundBelow >= shells.Length) return;
                 h = Native.GetWindow(h, Native.GW_HWNDNEXT);
             }
+            Config.LogEvent($"Z序自愈: 磁贴墙未位于全部桌面壳层之上 (foundBelow={foundBelow}/{shells.Length})，已重新置回壁纸上方");
             PlaceAboveDesktop();
+        }
+
+        private void HookSystemEvents()
+        {
+            if (sysEventsHooked) return;
+            try
+            {
+                SystemEvents.DisplaySettingsChanged += OnSystemDisplayChanged;
+                SystemEvents.SessionSwitch += OnSystemSessionSwitch;
+                SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
+                sysEventsHooked = true;
+            }
+            catch { }
+        }
+
+        private void UnhookSystemEvents()
+        {
+            if (!sysEventsHooked) return;
+            try
+            {
+                SystemEvents.DisplaySettingsChanged -= OnSystemDisplayChanged;
+                SystemEvents.SessionSwitch -= OnSystemSessionSwitch;
+                SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
+            }
+            catch { }
+            sysEventsHooked = false;
+        }
+
+        private void OnSystemDisplayChanged(object sender, EventArgs e) => PostRecover("DisplaySettingsChanged");
+
+        private void OnSystemSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.ConsoleConnect ||
+                e.Reason == SessionSwitchReason.RemoteConnect)
+                PostRecover("SessionSwitch:" + e.Reason);
+        }
+
+        private void OnSystemPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume) PostRecover("PowerResume");
+        }
+
+        private void PostRecover(string reason)
+        {
+            try
+            {
+                if (!IsDisposed && IsHandleCreated)
+                    BeginInvoke((MethodInvoker)delegate { RecoverDisplayAndZOrder(reason); });
+            }
+            catch { }
+        }
+
+        private void RecoverDisplayAndZOrder(string reason)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            Config.LogEvent($"系统事件恢复 ({reason}): Bounds={Bounds.Width}x{Bounds.Height} fade={fadeLevel:0.##}");
+            if (!windowed && stickBottom)
+            {
+                Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+                if (wa.Width >= 200 && wa.Height >= 200 && Bounds != wa)
+                {
+                    Bounds = wa;
+                    RecomputeMetrics(true);
+                }
+                if (!Visible) Visible = true;
+                PlaceAboveDesktop();
+            }
+            acrylicDirty = true;
+            EnsureAcrylic(false);
+            MarkDirtyAll();
+            Render(Rectangle.Empty, Clock.Now);
+            Wake(500);
         }
 
         private bool PinTo(IntPtr parent)
@@ -3239,14 +3351,13 @@ namespace TileDesk
                 return;
             }
 
-            if (m.Msg == Native.WM_WINDOWPOSCHANGING && stickBottom && !windowed)
+            if (m.Msg == Native.WM_WINDOWPOSCHANGING && stickBottom && !windowed && !placingZOrder)
             {
+                // 禁止系统/WinForms 意外把磁贴墙提到前台或压到 Progman 壁纸下面（旧版写 hwndInsertAfter=progman 会亲手把自己塞进壁纸背后！）
                 var wp = (Native.WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(Native.WINDOWPOS));
-                if ((wp.flags & Native.SWP_NOZORDER) == 0 && wp.hwndInsertAfter == IntPtr.Zero)
+                if ((wp.flags & Native.SWP_NOZORDER) == 0)
                 {
-                    IntPtr progman = Native.FindWindow("Progman", null);
-                    if (progman != IntPtr.Zero) wp.hwndInsertAfter = progman;
-                    else wp.flags |= Native.SWP_NOZORDER;
+                    wp.flags |= Native.SWP_NOZORDER;
                     Marshal.StructureToPtr(wp, m.LParam, false);
                 }
             }
@@ -3279,6 +3390,7 @@ namespace TileDesk
                 previewBackdrop?.Dispose(); previewBackdrop = null;
                 DisposeWatchers();
                 DisposeWallpaperWatcher();
+                UnhookSystemEvents();
                 lock (dataLock)
                 {
                     foreach (var it in allItems) it?.Dispose();
