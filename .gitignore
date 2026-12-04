@@ -1,12 +1,17 @@
-build/
-dist/
+# Build outputs
 bin/
 obj/
-*.log
-*.log.*
-*.bak
+dist/
+publish-single/
+TaskbarTap/bin/
+TaskbarTap/obj/
+
+# IDE & user files
+.vs/
+.vscode/
 *.user
 *.suo
-.vs/
+*.log
+*.tmp
 Thumbs.db
-desktop.ini
+Desktop.ini

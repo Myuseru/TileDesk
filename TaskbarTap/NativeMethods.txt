@@ -1,0 +1,14 @@
+IObjectWithSite
+IXamlDiagnostics
+IVisualTreeService
+IVisualTreeServiceCallback
+IVisualTreeServiceCallback2
+VisualElementState
+VisualElement
+ParentChildRelation
+VisualMutationType
+PropertyChainSource
+PropertyChainValue
+SourceInfo
+CoTaskMemFree
+SysFreeString
