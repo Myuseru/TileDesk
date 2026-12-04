@@ -12,7 +12,7 @@ namespace TileDesk
 
         public App()
         {
-            InitializeComponent();
+            RequestedTheme = ApplicationTheme.Dark;
             UnhandledException += (s, e) =>
             {
                 Config.LogEvent("WinUI 未处理异常: " + e.Exception);
@@ -27,14 +27,19 @@ namespace TileDesk
         protected override void OnLaunched(LaunchActivatedEventArgs args)
         {
             bool multi = false;
+            bool openSettings = false;
             string[] cmd = Environment.GetCommandLineArgs();
             for (int i = 1; i < cmd.Length; i++)
             {
                 string a = cmd[i].ToLowerInvariant();
                 if (a == "--multi") multi = true;
                 else if (a == "--windowed" || a == "-w") PreviewWindowed = true;
+                else if (a == "--settings" || a == "--test-settings") openSettings = true;
                 else if (a == "--data" && i + 1 < cmd.Length) Config.SetDataOverride(cmd[++i]);
             }
+
+            try { Resources.MergedDictionaries.Add(new Microsoft.UI.Xaml.Controls.XamlControlsResources()); }
+            catch (Exception ex) { Config.LogEvent("加载 XamlControlsResources 失败: " + ex); }
 
             if (!multi)
             {
@@ -53,6 +58,8 @@ namespace TileDesk
 
             wallWindow = new TileWallWindow(cfg, PreviewWindowed);
             wallWindow.Activate();
+            if (openSettings)
+                wallWindow.DispatcherQueue.TryEnqueue(() => wallWindow.OpenSettings());
         }
     }
 }

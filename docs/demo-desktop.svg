@@ -1,0 +1,309 @@
+<svg viewBox="0 0 880 410" width="880" height="410" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgWall" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#13192C"/>
+      <stop offset="45%" stop-color="#221E3D"/>
+      <stop offset="100%" stop-color="#15243A"/>
+    </linearGradient>
+    <radialGradient id="nebula1" cx="20%" cy="28%" r="46%">
+      <stop offset="0%" stop-color="#7EA6FF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#7EA6FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebula2" cx="78%" cy="70%" r="48%">
+      <stop offset="0%" stop-color="#D790E6" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#D790E6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="inkBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2A3358" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#48538A" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#2D365C" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="poster1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3B5B9A"/>
+      <stop offset="55%" stop-color="#6B5CA5"/>
+      <stop offset="100%" stop-color="#D58AC8"/>
+    </linearGradient>
+    <linearGradient id="poster2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E4B68"/>
+      <stop offset="60%" stop-color="#358697"/>
+      <stop offset="100%" stop-color="#7FD4B8"/>
+    </linearGradient>
+    <linearGradient id="poster3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6A3354"/>
+      <stop offset="55%" stop-color="#B05B7A"/>
+      <stop offset="100%" stop-color="#F2B382"/>
+    </linearGradient>
+    <linearGradient id="specBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#8FA8FF" stop-opacity="0.72"/>
+    </linearGradient>
+    <linearGradient id="progGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8FA8FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <radialGradient id="mistAccent" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#8FA8FF" stop-opacity="0.46"/>
+      <stop offset="55%" stop-color="#8FA8FF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#8FA8FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="btnGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#8FA8FF" stop-opacity="0.45"/>
+      <stop offset="60%" stop-color="#8FA8FF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#8FA8FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hkHair" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9BAEE6"/>
+      <stop offset="55%" stop-color="#B6A7E0"/>
+      <stop offset="100%" stop-color="#EFCDE7"/>
+    </linearGradient>
+    <clipPath id="frameClip">
+      <rect x="0" y="0" width="880" height="410" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <style>
+    .t-font { font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+    @keyframes taskbarInk {
+      0%, 28%, 100% { transform: scaleX(0); opacity: 0; }
+      40%, 66% { transform: scaleX(1); opacity: 1; }
+      78% { transform: scaleX(0); opacity: 0; }
+    }
+    @keyframes cardSpring {
+      0%, 16%, 70%, 100% { transform: translate(0px, 0px) scale(1); }
+      24% { transform: translate(0px, -5px) scale(1.045); }
+      28%, 62% { transform: translate(0px, -4px) scale(1.038); }
+    }
+    @keyframes cardGlow {
+      0%, 16%, 70%, 100% { opacity: 0; }
+      24%, 62% { opacity: 1; }
+    }
+    @keyframes clockSlide {
+      0%, 36%, 92%, 100% { transform: translateX(0px); }
+      46%, 80% { transform: translateX(-78px); }
+    }
+    @keyframes cornerFade {
+      0%, 38%, 90%, 100% { opacity: 0; }
+      48%, 78% { opacity: 1; }
+    }
+    @keyframes npCtrls {
+      0%, 22%, 74%, 100% { opacity: 0; transform: translateX(8px); }
+      32%, 64% { opacity: 1; transform: translateX(0px); }
+    }
+    @keyframes npBarW {
+      0%, 22%, 74%, 100% { transform: scaleX(1); }
+      32%, 64% { transform: scaleX(0.62); }
+    }
+    @keyframes eq1 { 0%,100%{transform:scaleY(0.28)} 50%{transform:scaleY(0.95)} }
+    @keyframes eq2 { 0%,100%{transform:scaleY(0.55)} 45%{transform:scaleY(0.22)} 80%{transform:scaleY(0.88)} }
+    @keyframes eq3 { 0%,100%{transform:scaleY(0.38)} 40%{transform:scaleY(1.0)} 75%{transform:scaleY(0.32)} }
+    @keyframes eq4 { 0%,100%{transform:scaleY(0.68)} 50%{transform:scaleY(0.25)} }
+    @keyframes hkBob { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-2px)} }
+    @keyframes sunRot { from{transform:rotate(0deg)} to{transform:rotate(360deg)} }
+
+    .tb-ink { transform-origin: 440px 18px; animation: taskbarInk 8s ease-in-out infinite; }
+    .card-hot { transform-origin: 185px 142px; animation: cardSpring 6.5s ease-in-out infinite; }
+    .card-hot-ring { animation: cardGlow 6.5s ease-in-out infinite; }
+    .clk-group { animation: clockSlide 7.2s ease-in-out infinite; }
+    .btn-group { animation: cornerFade 7.2s ease-in-out infinite; }
+    .np-ctrl-g { animation: npCtrls 7.2s ease-in-out infinite; }
+    .np-bar-g { transform-origin: 96px 362px; animation: npBarW 7.2s ease-in-out infinite; }
+    .eq-b { transform-box: fill-box; transform-origin: bottom; }
+    .a1 { animation: eq1 0.95s ease-in-out infinite; }
+    .a2 { animation: eq2 1.15s ease-in-out infinite; }
+    .a3 { animation: eq3 0.85s ease-in-out infinite; }
+    .a4 { animation: eq4 1.05s ease-in-out infinite; }
+    .hk-mini { animation: hkBob 2.4s ease-in-out infinite; }
+    .sun-r { transform-origin: 834px 334px; animation: sunRot 12s linear infinite; }
+  </style>
+
+  <g clip-path="url(#frameClip)">
+    <!-- 壁纸背景 -->
+    <rect width="880" height="410" fill="url(#bgWall)"/>
+    <rect width="880" height="410" fill="url(#nebula1)"/>
+    <rect width="880" height="410" fill="url(#nebula2)"/>
+    <!-- 点缀星尘 -->
+    <g fill="#FFFFFF" opacity="0.45">
+      <circle cx="142" cy="78" r="1.2"/><circle cx="318" cy="56" r="1.5"/>
+      <circle cx="520" cy="84" r="1.1"/><circle cx="712" cy="64" r="1.4"/>
+      <circle cx="645" cy="215" r="1.2"/><circle cx="788" cy="148" r="1.3"/>
+    </g>
+
+    <!-- 1. 顶部沉浸式 96 分区水彩动态任务栏 -->
+    <rect x="0" y="0" width="880" height="36" fill="#0F1424" fill-opacity="0.16"/>
+    <rect class="tb-ink" x="0" y="0" width="880" height="36" fill="url(#inkBar)"/>
+    <line x1="0" y1="36" x2="880" y2="36" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <!-- 任务栏居中图标 -->
+    <g transform="translate(388, 9)" opacity="0.92">
+      <rect x="0" y="0" width="18" height="18" rx="4" fill="#60CDFF"/>
+      <rect x="28" y="0" width="18" height="18" rx="4" fill="#A78BFA"/>
+      <rect x="56" y="0" width="18" height="18" rx="4" fill="#F472B6"/>
+      <rect x="84" y="0" width="18" height="18" rx="4" fill="#34D399"/>
+    </g>
+    <text class="t-font" x="16" y="22" fill="#DCE6FF" fill-opacity="0.72" font-size="11">沉浸式动态任务栏 · 96 分区水彩浸润 + 顶部防遮挡守护</text>
+    <text class="t-font" x="826" y="22" fill="#FFFFFF" fill-opacity="0.88" font-size="11">22:58</text>
+
+    <!-- 2. 磁贴墙：2:3 海报卡 + 亚克力磨砂卡 + 桌面分组卡 -->
+    <!-- 卡片 1：Steam 封面卡 -->
+    <g transform="translate(36, 70)">
+      <rect width="90" height="135" rx="11" fill="url(#poster1)" stroke="#FFFFFF" stroke-opacity="0.22"/>
+      <circle cx="45" cy="56" r="24" fill="#FFFFFF" fill-opacity="0.18"/>
+      <path d="M45 36 L49 48 L61 52 L49 56 L45 68 L41 56 L29 52 L41 48 Z" fill="#FFFFFF" fill-opacity="0.85"/>
+      <rect x="16" y="106" width="58" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.55"/>
+      <rect x="26" y="117" width="38" height="4" rx="2" fill="#FFFFFF" fill-opacity="0.32"/>
+    </g>
+
+    <!-- 卡片 2：悬停硬件弹簧示范卡（放大上浮 + 主题色描边 + 标题淡入！） -->
+    <g class="card-hot">
+      <g transform="translate(140, 70)">
+        <rect class="card-hot-ring" x="-4" y="-4" width="98" height="143" rx="14" fill="none" stroke="#8FA8FF" stroke-width="2.4" opacity="0.9"/>
+        <rect width="90" height="135" rx="11" fill="url(#poster2)" stroke="#FFFFFF" stroke-opacity="0.32"/>
+        <path d="M18 96 Q45 58 72 86 L72 124 Q45 130 18 124 Z" fill="#0F2C38" fill-opacity="0.35"/>
+        <circle cx="62" cy="40" r="14" fill="#FEF08A" fill-opacity="0.78"/>
+        <g class="card-hot-ring">
+          <rect x="0" y="104" width="90" height="31" rx="11" fill="#0B1020" fill-opacity="0.58"/>
+          <text class="t-font" x="45" y="124" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="600">Stardew Valley</text>
+        </g>
+      </g>
+    </g>
+
+    <!-- 卡片 3：Steam 暖色海报卡 -->
+    <g transform="translate(244, 70)">
+      <rect width="90" height="135" rx="11" fill="url(#poster3)" stroke="#FFFFFF" stroke-opacity="0.22"/>
+      <circle cx="45" cy="54" r="22" fill="#FFF1E6" fill-opacity="0.22"/>
+      <rect x="20" y="96" width="50" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.55"/>
+    </g>
+
+    <!-- 卡片 4：亚克力磨砂软件卡 -->
+    <g transform="translate(348, 70)">
+      <rect width="90" height="135" rx="11" fill="#FFFFFF" fill-opacity="0.10" stroke="#FFFFFF" stroke-opacity="0.24"/>
+      <rect x="25" y="45" width="40" height="40" rx="10" fill="#60CDFF" fill-opacity="0.88"/>
+      <path d="M37 65 L45 55 L53 65 L45 75 Z" fill="#FFFFFF"/>
+    </g>
+
+    <!-- 卡片 5：文件夹分组卡片（2x2 迷你图标宫格） -->
+    <g transform="translate(452, 70)">
+      <rect width="90" height="135" rx="11" fill="#FFFFFF" fill-opacity="0.11" stroke="#FFFFFF" stroke-opacity="0.26"/>
+      <rect x="16" y="28" width="25" height="25" rx="6" fill="#A78BFA" fill-opacity="0.85"/>
+      <rect x="49" y="28" width="25" height="25" rx="6" fill="#34D399" fill-opacity="0.85"/>
+      <rect x="16" y="61" width="25" height="25" rx="6" fill="#F472B6" fill-opacity="0.85"/>
+      <rect x="49" y="61" width="25" height="25" rx="6" fill="#60CDFF" fill-opacity="0.85"/>
+      <text class="t-font" x="45" y="118" text-anchor="middle" fill="#E8EEFF" fill-opacity="0.85" font-size="11">生产力 · 4项</text>
+    </g>
+
+    <!-- 卡片 6：第二排磨砂卡示意 -->
+    <g transform="translate(36, 219)">
+      <rect width="90" height="72" rx="11" fill="#FFFFFF" fill-opacity="0.08" stroke="#FFFFFF" stroke-opacity="0.18"/>
+      <circle cx="45" cy="36" r="14" fill="#FBBF24" fill-opacity="0.78"/>
+    </g>
+    <g transform="translate(140, 219)">
+      <rect width="90" height="72" rx="11" fill="#FFFFFF" fill-opacity="0.08" stroke="#FFFFFF" stroke-opacity="0.18"/>
+      <rect x="31" y="22" width="28" height="28" rx="7" fill="#FB7185" fill-opacity="0.78"/>
+    </g>
+
+    <!-- 右侧特性标签 -->
+    <g transform="translate(596, 86)">
+      <rect width="246" height="114" rx="14" fill="#0F1426" fill-opacity="0.38" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <text class="t-font" x="18" y="28" fill="#FFFFFF" font-size="13" font-weight="600">TileDesk v5.0.1 · Native GPU</text>
+      <text class="t-font" x="18" y="52" fill="#C7D4F5" font-size="11">• 纯单个 TileDesk.exe，零伴随依赖文件</text>
+      <text class="t-font" x="18" y="72" fill="#C7D4F5" font-size="11">• 120Hz+ Composition 硬件弹簧 + 空白穿透</text>
+      <text class="t-font" x="18" y="92" fill="#C7D4F5" font-size="11">• 自动壁纸取色 · 柔雾底板 · 悬停让位微交互</text>
+    </g>
+
+    <!-- 3. 左下角：SMTC 迷你播放器（柔雾底板 + 悬停收缩展开 3 颗按钮） -->
+    <ellipse cx="145" cy="358" rx="148" ry="44" fill="url(#mistAccent)"/>
+    <g>
+      <rect x="34" y="334" width="48" height="48" rx="8" fill="url(#poster1)" stroke="#FFFFFF" stroke-opacity="0.32"/>
+      <text class="t-font" x="58" y="365" text-anchor="middle" fill="#FFFFFF" font-size="20">♫</text>
+      <text class="t-font" x="96" y="348" fill="#FFFFFF" font-size="12.5" font-weight="600">Starlight Lullaby</text>
+      <text class="t-font" x="96" y="363" fill="#CBD5F5" font-size="10.5">Gemini Hakimi</text>
+      <g class="np-bar-g">
+        <rect x="96" y="372" width="166" height="3.2" rx="1.6" fill="#FFFFFF" fill-opacity="0.24"/>
+        <rect x="96" y="372" width="108" height="3.2" rx="1.6" fill="url(#progGrad)"/>
+      </g>
+      <!-- 悬停展开的 3 颗媒体控制按钮 -->
+      <g class="np-ctrl-g">
+        <circle cx="232" cy="358" r="14" fill="url(#btnGlow)"/>
+        <polygon points="210,353 210,363 203,358" fill="#FFFFFF" opacity="0.9"/>
+        <rect x="200" y="353" width="2" height="10" fill="#FFFFFF" opacity="0.9"/>
+        <rect x="228" y="352" width="3" height="12" rx="1" fill="#FFFFFF"/>
+        <rect x="234" y="352" width="3" height="12" rx="1" fill="#FFFFFF"/>
+        <polygon points="251,353 251,363 258,358" fill="#FFFFFF" opacity="0.9"/>
+        <rect x="259" y="353" width="2" height="10" fill="#FFFFFF" opacity="0.9"/>
+      </g>
+    </g>
+
+    <!-- 4. 底部居中：WASAPI 流光音频频谱 -->
+    <g transform="translate(316, 330)">
+      <rect class="eq-b a1" x="0"   y="10" width="6" height="46" rx="3" fill="url(#specBar)"/>
+      <rect class="eq-b a2" x="10"  y="6"  width="6" height="50" rx="3" fill="url(#specBar)"/>
+      <rect class="eq-b a3" x="20"  y="2"  width="6" height="54" rx="3" fill="url(#specBar)"/>
+      <rect class="eq-b a4" x="30"  y="8"  width="6" height="48" rx="3" fill="url(#specBar)"/>
+      <rect class="eq-b a1" x="40"  y="4"  width="6" height="52" rx="3" fill="url(#specBar)" style="animation-delay:.18s"/>
+      <rect class="eq-b a3" x="50"  y="0"  width="6" height="56" rx="3" fill="url(#specBar)" style="animation-delay:.32s"/>
+      <rect class="eq-b a2" x="60"  y="4"  width="6" height="52" rx="3" fill="url(#specBar)" style="animation-delay:.12s"/>
+      <rect class="eq-b a4" x="70"  y="2"  width="6" height="54" rx="3" fill="url(#specBar)" style="animation-delay:.45s"/>
+      <rect class="eq-b a1" x="80"  y="6"  width="6" height="50" rx="3" fill="url(#specBar)" style="animation-delay:.24s"/>
+      <rect class="eq-b a3" x="90"  y="0"  width="6" height="56" rx="3" fill="url(#specBar)" style="animation-delay:.52s"/>
+      <rect class="eq-b a2" x="100" y="4"  width="6" height="52" rx="3" fill="url(#specBar)" style="animation-delay:.08s"/>
+      <rect class="eq-b a4" x="110" y="6"  width="6" height="50" rx="3" fill="url(#specBar)" style="animation-delay:.36s"/>
+      <rect class="eq-b a1" x="120" y="2"  width="6" height="54" rx="3" fill="url(#specBar)" style="animation-delay:.62s"/>
+      <rect class="eq-b a3" x="130" y="4"  width="6" height="52" rx="3" fill="url(#specBar)" style="animation-delay:.22s"/>
+      <rect class="eq-b a2" x="140" y="0"  width="6" height="56" rx="3" fill="url(#specBar)" style="animation-delay:.48s"/>
+      <rect class="eq-b a4" x="150" y="6"  width="6" height="50" rx="3" fill="url(#specBar)" style="animation-delay:.16s"/>
+      <rect class="eq-b a1" x="160" y="4"  width="6" height="52" rx="3" fill="url(#specBar)" style="animation-delay:.40s"/>
+      <rect class="eq-b a3" x="170" y="8"  width="6" height="48" rx="3" fill="url(#specBar)" style="animation-delay:.28s"/>
+      <rect class="eq-b a2" x="180" y="10" width="6" height="46" rx="3" fill="url(#specBar)" style="animation-delay:.55s"/>
+      <rect class="eq-b a4" x="190" y="12" width="6" height="44" rx="3" fill="url(#specBar)" style="animation-delay:.10s"/>
+    </g>
+
+    <!-- 5. 右下角：悬停显现的回收站 & 设置按钮 -->
+    <g class="btn-group">
+      <circle cx="806" cy="358" r="20" fill="url(#btnGlow)"/>
+      <circle cx="846" cy="358" r="20" fill="url(#btnGlow)"/>
+      <g fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" opacity="0.92">
+        <path d="M799 354 h14 M803 354 v-2 h6 v2 M801 354 l1 10 h8 l1-10"/>
+        <circle cx="846" cy="358" r="4"/>
+        <path d="M846 351 v2 M846 363 v2 M839 358 h2 M851 358 h2"/>
+      </g>
+    </g>
+
+    <!-- 6. 右下角：时钟天气 + 动态小哈基米（悬停一起平滑左移让位！） -->
+    <g class="clk-group">
+      <ellipse cx="745" cy="358" rx="134" ry="42" fill="url(#mistAccent)"/>
+      <text class="t-font" x="630" y="370" fill="#FFFFFF" font-size="34" font-weight="300">22:58</text>
+      <text class="t-font" x="719" y="352" fill="#E8EEFF" font-size="11.5">12月4日 周五</text>
+      <text class="t-font" x="719" y="368" fill="#C9DCFF" font-size="11.5">中山 · 24°C 晴</text>
+
+      <!-- 右侧小哈基米迷你矢量示意 -->
+      <g class="hk-mini">
+        <!-- 扁平旋转小太阳 -->
+        <g class="sun-r" stroke="#F4D58D" stroke-width="1.6" stroke-linecap="round">
+          <line x1="834" y1="325" x2="834" y2="327.5"/>
+          <line x1="834" y1="340.5" x2="834" y2="343"/>
+          <line x1="825" y1="334" x2="827.5" y2="334"/>
+          <line x1="840.5" y1="334" x2="843" y2="334"/>
+        </g>
+        <circle cx="834" cy="334" r="4.5" fill="#F0C46B"/>
+        <!-- 小哈基米 -->
+        <g transform="translate(794, 326) scale(0.42)">
+          <path d="M40 56 C32 70 30 92 34 108 L46 112 L94 112 L106 108 C110 92 108 70 100 56 Z" fill="#8C93CC"/>
+          <path d="M43 56 C33 65 29 76 35 83 C28 90 25 99 22 106 C30 106 37 100 40 91 Z" fill="url(#hkHair)"/>
+          <path d="M97 56 C107 65 111 76 105 83 C112 90 115 99 118 106 C110 106 103 100 100 91 Z" fill="url(#hkHair)"/>
+          <path d="M58 87 L82 87 L88 110 Q70 115 52 110 Z" fill="#333660"/>
+          <circle cx="36" cy="52" r="9" fill="url(#hkHair)"/>
+          <circle cx="104" cy="52" r="9" fill="url(#hkHair)"/>
+          <path d="M40 47 L38 20 L60 34 Z M100 47 L102 20 L80 34 Z" fill="#99ACE6"/>
+          <ellipse cx="70" cy="56" rx="32" ry="28" fill="url(#hkHair)"/>
+          <ellipse cx="70" cy="64" rx="23" ry="23" fill="#FCF4EE"/>
+          <ellipse cx="58" cy="67" rx="5.2" ry="5.8" fill="#BE6498"/>
+          <ellipse cx="82" cy="67" rx="5.2" ry="5.8" fill="#CCA058"/>
+          <circle cx="56" cy="64.5" r="2" fill="#FFFFFF"/>
+          <circle cx="80" cy="64.5" r="2" fill="#FFFFFF"/>
+          <path d="M66 76 Q68 79 70 76.8 Q72 79 74 76" fill="none" stroke="#6E4E6B" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M38 56 C39 36 52 27 70 27 C88 27 101 36 102 56 C94 46 84 48 70 63 C56 48 46 46 38 56 Z" fill="url(#hkHair)"/>
+          <path d="M94 39 L98 47 L106 50 L98 53 L94 61 L90 53 L82 50 L90 47 Z" fill="#96D6E3"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>
