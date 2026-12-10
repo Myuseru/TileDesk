@@ -195,7 +195,18 @@ namespace TileDesk
         {
             if (Handle == IntPtr.Zero || Visible == show) return;
             Visible = show;
-            ShowWindow(Handle, show ? SW_SHOWNA : SW_HIDE);
+            if (show)
+            {
+                // 关键修复：使用 SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE 显示，
+                // 彻底避免 ShowWindow(SW_SHOWNA) 把频谱/时钟浮层强行拉到无边框全屏游戏或普通窗口上方！
+                Native.SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0,
+                    Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER |
+                    Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+            }
+            else
+            {
+                ShowWindow(Handle, SW_HIDE);
+            }
         }
 
         /// <summary>零重绘极速更新浮层整体不透明度（用于 60fps 平滑淡入淡出）。</summary>

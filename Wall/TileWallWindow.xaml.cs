@@ -435,6 +435,32 @@ namespace TileDesk
 
             // 3) 每 ~2.1s 校准桌面 Z 序（主墙 + 三大透明浮层统一锁在壁纸正上方）
             if (logicCounter % 6 == 0) KeepAboveDesktop();
+
+            // 4) 每 ~30s 极轻量巡检快捷方式目标 exe/ico 更新时间，软件原地更新新图标时自动热刷新
+            if (logicCounter % 90 == 0 && watchDueMs == 0 && HasAnyIconSourceUpdated())
+                watchDueMs = Environment.TickCount64 + 600;
+        }
+
+        private bool HasAnyIconSourceUpdated()
+        {
+            bool Check(TileEntry e)
+            {
+                if (string.IsNullOrEmpty(e.IconSourceFile) || e.IconSourceStampUtc == 0) return false;
+                try
+                {
+                    if (!File.Exists(e.IconSourceFile)) return false;
+                    return File.GetLastWriteTimeUtc(e.IconSourceFile).Ticks != e.IconSourceStampUtc;
+                }
+                catch { return false; }
+            }
+            foreach (var it in items)
+            {
+                if (Check(it)) return true;
+                if (it.GroupMembers != null)
+                    foreach (var m in it.GroupMembers)
+                        if (Check(m)) return true;
+            }
+            return false;
         }
 
         private void UpdateWallFadeTarget()

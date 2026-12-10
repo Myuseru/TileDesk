@@ -25,6 +25,8 @@ namespace TileDesk
         public List<TileEntry> GroupMembers;
 
         public string ArtFilePath; // 封面或图片缩略图本地路径
+        public string IconSourceFile; // 实际图标来源 PE/.ico 文件路径（用于绕过过期系统缓存并感知软件更新）
+        public long IconSourceStampUtc;
         public byte[] IconPng;     // 后台预编码 PNG 字节，UI 线程极速转为 GPU BitmapImage
         public byte[] ArtPng;
         public Color Tint = Color.FromArgb(62, 74, 102);
@@ -427,10 +429,12 @@ namespace TileDesk
                 }
             }
 
-            // 2) 若无封面则提取 Shell 高清图标
+            // 2) 若无封面则优先直读目标 PE/.ico 最新图标资源（绕过 Windows 陈旧图标缓存），失败再回退 Shell 缓存
             if (e.ArtPng == null)
             {
-                e.IconPng = ExtractShellPng(e.Path, isMember ? 128 : 256, thumbnailOnly: false, out Color tint);
+                int iconSz = isMember ? 128 : 256;
+                e.IconPng = TryExtractFreshIconPng(e.Path, iconSz, out Color tint, out e.IconSourceFile, out e.IconSourceStampUtc)
+                    ?? ExtractShellPng(e.Path, iconSz, thumbnailOnly: false, out tint);
                 if (e.IconPng != null) e.Tint = tint;
             }
         }
@@ -488,6 +492,190 @@ namespace TileDesk
                 if (rf != RotateFlipType.RotateNoneFlipNone) img.RotateFlip(rf);
             }
             catch { }
+        }
+
+        private static readonly Guid CLSID_ShellLink = new Guid("00021401-0000-0000-C000-000000000046");
+
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+            void GetIDList(out IntPtr ppidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+            void GetHotkey(out short pwHotkey);
+            void SetHotkey(short wHotkey);
+            void GetShowCmd(out int piShowCmd);
+            void SetShowCmd(int iShowCmd);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+            void Resolve(IntPtr hwnd, uint fFlags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+        }
+
+        [ComImport, Guid("0000010b-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPersistFile
+        {
+            void GetClassID(out Guid pClassID);
+            [PreserveSig] int IsDirty();
+            void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+            void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+            void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+            void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PrivateExtractIconsW(string szFileName, int nIconIndex, int cxIcon, int cyIcon,
+            IntPtr[] phicon, uint[] piconid, uint nIcons, uint flags);
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        /// <summary>
+        /// 解析 .lnk / .url / .exe / .ico 的真实磁盘图标源并直接从 PE/ICO 资源提取高清 32bpp 图标，
+        /// 彻底绕过 Windows 经常过期不刷新的 iconcache_*.db（如软件自动更新新图标但 .lnk 未变）。
+        /// </summary>
+        private static byte[] TryExtractFreshIconPng(string path, int size, out Color tint, out string srcFile, out long srcStampUtc)
+        {
+            tint = Color.FromArgb(62, 74, 102);
+            srcFile = null;
+            srcStampUtc = 0;
+
+            if (!ResolveIconSource(path, out string iconFile, out int iconIndex))
+                return null;
+
+            IntPtr hIcon = IntPtr.Zero;
+            try
+            {
+                var icons = new IntPtr[1];
+                var ids = new uint[1];
+                uint count = PrivateExtractIconsW(iconFile, iconIndex, size, size, icons, ids, 1, 0);
+                if (count == 0 || count == 0xFFFFFFFF || icons[0] == IntPtr.Zero)
+                    return null;
+                hIcon = icons[0];
+
+                using var ic = Icon.FromHandle(hIcon);
+                using var bmp = ic.ToBitmap();
+                if (bmp == null || bmp.Width < 16 || bmp.Height < 16) return null;
+
+                tint = DominantColor(bmp, tint);
+                srcFile = iconFile;
+                try { srcStampUtc = File.GetLastWriteTimeUtc(iconFile).Ticks; } catch { }
+
+                using var outMs = new MemoryStream();
+                bmp.Save(outMs, ImageFormat.Png);
+                return outMs.ToArray();
+            }
+            catch { return null; }
+            finally
+            {
+                if (hIcon != IntPtr.Zero) DestroyIcon(hIcon);
+            }
+        }
+
+        private static bool ResolveIconSource(string path, out string iconFile, out int iconIndex)
+        {
+            iconFile = null;
+            iconIndex = 0;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+
+            string ext = Path.GetExtension(path);
+            if (string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(ext, ".ico", StringComparison.OrdinalIgnoreCase))
+            {
+                iconFile = path;
+                iconIndex = 0;
+                return true;
+            }
+
+            if (string.Equals(ext, ".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                object comObj = null;
+                try
+                {
+                    Type t = Type.GetTypeFromCLSID(CLSID_ShellLink);
+                    if (t == null) return false;
+                    comObj = Activator.CreateInstance(t);
+                    var link = (IShellLinkW)comObj;
+                    ((IPersistFile)comObj).Load(path, 0 /* STGM_READ */);
+
+                    var sbIcon = new StringBuilder(1024);
+                    link.GetIconLocation(sbIcon, sbIcon.Capacity, out int idx);
+                    string candidate = ExpandAndValidateIconFile(sbIcon.ToString());
+                    if (candidate != null)
+                    {
+                        iconFile = candidate;
+                        iconIndex = idx;
+                        return true;
+                    }
+
+                    var sbTarget = new StringBuilder(1024);
+                    link.GetPath(sbTarget, sbTarget.Capacity, IntPtr.Zero, 0);
+                    string target = ExpandAndValidateIconFile(sbTarget.ToString());
+                    if (target != null)
+                    {
+                        iconFile = target;
+                        iconIndex = 0;
+                        return true;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (comObj != null) { try { Marshal.ReleaseComObject(comObj); } catch { } }
+                }
+                return false;
+            }
+
+            if (string.Equals(ext, ".url", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    string f = null;
+                    int idx = 0;
+                    foreach (string raw in File.ReadLines(path))
+                    {
+                        string line = raw.Trim();
+                        if (line.StartsWith("IconFile=", StringComparison.OrdinalIgnoreCase))
+                            f = line.Substring(9).Trim().Trim('"');
+                        else if (line.StartsWith("IconIndex=", StringComparison.OrdinalIgnoreCase))
+                            int.TryParse(line.Substring(10).Trim(), out idx);
+                    }
+                    string valid = ExpandAndValidateIconFile(f);
+                    if (valid != null)
+                    {
+                        iconFile = valid;
+                        iconIndex = idx;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+
+            return false;
+        }
+
+        private static string ExpandAndValidateIconFile(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            try
+            {
+                string p = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
+                if (!File.Exists(p)) return null;
+                string ext = Path.GetExtension(p);
+                if (string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".ico", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".dll", StringComparison.OrdinalIgnoreCase))
+                    return p;
+            }
+            catch { }
+            return null;
         }
 
         private static byte[] ExtractShellPng(string path, int size, bool thumbnailOnly, out Color tint)

@@ -935,19 +935,29 @@ namespace TileDesk
             specHost.SetVisible(true);
         }
 
-        /// <summary>检测主屏幕工作区上是否存在已最大化的外部应用窗口（仅最大化时才平滑淡出隐藏频谱）。</summary>
+        /// <summary>检测主屏幕是否存在最大化或无边框全屏的外部应用窗口（游戏/视频全屏时自动淡出隐藏频谱并休眠）。</summary>
         private bool HasMaximizedExternalWindow()
         {
             bool found = false;
+            Rectangle scr = Native.PrimaryScreenBounds();
             int waCx = workArea.Left + workArea.Width / 2;
             int waCy = workArea.Top + workArea.Height / 2;
             Native.EnumWindows((h, lp) =>
             {
-                if (!IsWindowVisible(h) || IsIconic(h) || !IsZoomed(h)) return true;
+                if (!IsWindowVisible(h) || IsIconic(h)) return true;
                 GetWindowThreadProcessId(h, out uint pid);
                 if (pid == selfPid) return true;
                 if (DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
                     return true;
+
+                bool zoomed = IsZoomed(h);
+                if (!zoomed)
+                {
+                    // 非最大化窗口跳过点击穿透/工具浮层，避免桌面壁纸或透明覆盖层误触发
+                    int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                    if ((ex & (Native.WS_EX_TRANSPARENT | Native.WS_EX_TOOLWINDOW)) != 0)
+                        return true;
+                }
 
                 var sb = new System.Text.StringBuilder(64);
                 Native.GetClassName(h, sb, sb.Capacity);
@@ -956,8 +966,17 @@ namespace TileDesk
                     cls == "Shell_SecondaryTrayWnd" || cls == "Windows.UI.Core.CoreWindow")
                     return true;
 
-                if (Native.GetWindowRect(h, out RECT rc) &&
-                    waCx >= rc.Left && waCx <= rc.Right && waCy >= rc.Top && waCy <= rc.Bottom)
+                if (!Native.GetWindowRect(h, out RECT rc)) return true;
+
+                bool coversScreen = rc.Left <= scr.Left + 2 && rc.Top <= scr.Top + 2 &&
+                                    rc.Right >= scr.Right - 2 && rc.Bottom >= scr.Bottom - 2;
+                bool coversWorkArea = rc.Left <= workArea.Left + 2 && rc.Top <= workArea.Top + 2 &&
+                                      rc.Right >= workArea.Right - 2 && rc.Bottom >= workArea.Bottom - 2;
+                bool zoomedOnPrimary = zoomed &&
+                                       waCx >= rc.Left && waCx <= rc.Right &&
+                                       waCy >= rc.Top && waCy <= rc.Bottom;
+
+                if (zoomedOnPrimary || coversScreen || coversWorkArea)
                 {
                     found = true;
                     return false;
