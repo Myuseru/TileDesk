@@ -93,7 +93,7 @@ namespace TileDesk
                 p.IsMaximizable = false;
                 p.IsAlwaysOnTop = true;
             }
-            appWin.IsShownInSwitchers = false;
+            try { appWin.IsShownInSwitchers = false; } catch { }
             appWin.MoveAndResize(new RectInt32(wa.Left + (wa.Width - pxW) / 2, wa.Top + (wa.Height - pxH) / 2, pxW, pxH));
             Native.SetImmersiveDarkMode(hwnd, true);
             Native.SetCornerPreference(hwnd, Native.DWMWCP_ROUND);

@@ -574,7 +574,7 @@ namespace TileDesk
                 p.IsMaximizable = false;
                 p.IsAlwaysOnTop = true;
             }
-            appWin.IsShownInSwitchers = false;
+            try { appWin.IsShownInSwitchers = false; } catch { }
 
             // 与 AcrylicMenuWindow 完全同源的无框圆角弹出窗样式，彻底消除 Win11 残留的亮白 1px 怪异边框
             int style = Native.GetWindowLong(hwnd, Native.GWL_STYLE);

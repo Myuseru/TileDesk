@@ -240,7 +240,7 @@ namespace TileDesk
 
             if (!windowed)
             {
-                appWin.IsShownInSwitchers = false;
+                try { appWin.IsShownInSwitchers = false; } catch { }
                 int style = Native.GetWindowLong(hwnd, Native.GWL_STYLE);
                 Native.SetWindowLong(hwnd, Native.GWL_STYLE, (style & ~(Native.WS_CAPTION | Native.WS_THICKFRAME | Native.WS_BORDER)) | Native.WS_POPUP);
                 int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);

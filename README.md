@@ -6,10 +6,10 @@
 
 > ✨ **本项目全部代码均由哈基米（Gemini）输出** ✨
 
-[![Version](https://img.shields.io/badge/Release-v5.0.2-7C9EFF?style=flat-square)](https://github.com/Myuseru/TileDesk/releases/tag/v5.0.2)
+[![Version](https://img.shields.io/badge/Release-v5.0.2.1-7C9EFF?style=flat-square)](https://github.com/Myuseru/TileDesk/releases/tag/v5.0.2.1)
 [![Platform](https://img.shields.io/badge/Windows-11%20x64-60CDFF?style=flat-square)](https://github.com/Myuseru/TileDesk)
 [![Engine](https://img.shields.io/badge/WinUI%203-DirectComposition%20GPU-A78BFA?style=flat-square)](https://github.com/Myuseru/TileDesk)
-[![Single EXE](https://img.shields.io/badge/Package-Pure%20Single%20EXE-34D399?style=flat-square)](https://github.com/Myuseru/TileDesk/releases/tag/v5.0.2)
+[![Single EXE](https://img.shields.io/badge/Package-Pure%20Single%20EXE-34D399?style=flat-square)](https://github.com/Myuseru/TileDesk/releases/tag/v5.0.2.1)
 
 <br />
 
@@ -143,7 +143,7 @@ powershell -ExecutionPolicy Bypass -File .\publish.ps1
 ```text
 TileDesk/
 ├─ App.xaml / App.xaml.cs          # WinUI 3 应用入口（纯 C# 资源加载，零 xbf/pri 外部依赖）
-├─ Version.cs                      # 统一版本号（5.0.2）
+├─ Version.cs                      # 统一版本号（5.0.2.1）
 ├─ TileDesk.csproj                 # 主项目配置（内嵌图标、底图与 TAP 自动预构建）
 ├─ publish.ps1                     # 一键单文件发布脚本
 ├─ docs/                           # README 动态演示 SVG 动画
