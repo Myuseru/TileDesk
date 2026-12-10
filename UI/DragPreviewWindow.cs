@@ -24,9 +24,11 @@ namespace TileDesk
         private readonly Image blurBgImg;
         private readonly TranslateTransform blurBgShift;
         private readonly Grid contentHost;
+        private readonly Border mergeOverlay;
 
         private int curPxW = 120, curPxH = 180;
         private double curScale = 1.0;
+        private bool mergeHoverActive;
 
         public DragPreviewWindow()
         {
@@ -58,6 +60,15 @@ namespace TileDesk
 
             contentHost = new Grid();
 
+            mergeOverlay = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(2.2),
+                Opacity = 0,
+                OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(130) },
+                IsHitTestVisible = false
+            };
+
             cardRoot = new Grid
             {
                 RequestedTheme = ElementTheme.Dark,
@@ -67,6 +78,7 @@ namespace TileDesk
             };
             cardRoot.Children.Add(bgCanvas);
             cardRoot.Children.Add(contentHost);
+            cardRoot.Children.Add(mergeOverlay);
             Content = cardRoot;
 
             hwnd = WindowNative.GetWindowHandle(this);
@@ -125,6 +137,12 @@ namespace TileDesk
             double rad = Math.Clamp(cfg.cornerRadius, 0, 26);
             cardRoot.CornerRadius = new CornerRadius(rad);
             cardRoot.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(200, accent.R, accent.G, accent.B));
+            mergeOverlay.CornerRadius = new CornerRadius(rad);
+            mergeOverlay.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(245, accent.R, accent.G, accent.B));
+            mergeOverlay.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(42, accent.R, accent.G, accent.B));
+            mergeOverlay.Opacity = 0;
+            mergeHoverActive = false;
+            TileCardFactory.AnimateSpringScale(contentHost, 1.0f, 0f);
 
             // 用与 cardRoot 完全一致的圆角半径裁切窗口物理区域，彻底消除 DWMWCP_ROUND (8px) 与大圆角之间的四个小黑角！
             int rr = Math.Max(2, (int)Math.Round(rad * 2.0 * curScale));
@@ -208,8 +226,18 @@ namespace TileDesk
                 Native.SWP_NOACTIVATE | Native.SWP_NOSIZE);
         }
 
+        /// <summary>悬停在可合并目标上方时，缩小内容并亮起主题色光晕，提示松手即可吸入分组。</summary>
+        public void SetMergeHover(bool active)
+        {
+            if (mergeHoverActive == active) return;
+            mergeHoverActive = active;
+            mergeOverlay.Opacity = active ? 1.0 : 0.0;
+            TileCardFactory.AnimateSpringScale(contentHost, active ? 0.87f : 1.0f, 0f);
+        }
+
         public void EndDrag()
         {
+            SetMergeHover(false);
             Native.SetWindowPos(hwnd, IntPtr.Zero, -9999, -9999, 0, 0,
                 Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
             var appWin = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(hwnd));

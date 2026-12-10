@@ -13,8 +13,8 @@ namespace TileDesk
     /// </summary>
     internal static class TileCardFactory
     {
-        /// <summary>构建 2×3 迷你缩略图分组网格（无底部暗影、不常显名称、完整利用整卡空间）。</summary>
-        public static Grid BuildGroupMiniGrid(TileEntry group)
+        /// <summary>构建 2×3 迷你缩略图分组网格（可选排除正被拖出在手里的成员，避免重复显示）。</summary>
+        public static Grid BuildGroupMiniGrid(TileEntry group, TileEntry excludeMember = null)
         {
             var grid = new Grid
             {
@@ -28,8 +28,14 @@ namespace TileDesk
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            var members = group.GroupMembers;
-            if (members == null || members.Count == 0) return grid;
+            var rawMembers = group.GroupMembers;
+            if (rawMembers == null || rawMembers.Count == 0) return grid;
+
+            var members = excludeMember == null
+                ? rawMembers
+                : rawMembers.FindAll(x => !ReferenceEquals(x, excludeMember) &&
+                    !string.Equals(x.Path, excludeMember.Path, StringComparison.OrdinalIgnoreCase));
+            if (members.Count == 0) return grid;
 
             int total = members.Count;
             int show = Math.Min(6, total);
@@ -112,6 +118,99 @@ namespace TileDesk
                 offsetAnim.Period = TimeSpan.FromMilliseconds(45);
                 ElementCompositionPreview.SetIsTranslationEnabled(element, true);
                 visual.StartAnimation("Translation", offsetAnim);
+            }
+            catch { }
+        }
+
+        /// <summary>被拖卡片松手飞入目标卡片中心：从指定起始缩放无缝承接悬浮卡，同步位移、缩小并淡出（120Hz GPU Composition）。</summary>
+        public static void AnimateAbsorbIntoTarget(UIElement element, float dx, float dy, int durationMs = 185, float startScale = 0.92f)
+        {
+            try
+            {
+                Visual v = ElementCompositionPreview.GetElementVisual(element);
+                Compositor comp = v.Compositor;
+                ElementCompositionPreview.SetIsTranslationEnabled(element, true);
+
+                if (element is FrameworkElement fe && fe.ActualWidth > 0 && fe.ActualHeight > 0)
+                    v.CenterPoint = new Vector3((float)(fe.ActualWidth * 0.5), (float)(fe.ActualHeight * 0.5), 0f);
+
+                var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.32f, 0.0f), new Vector2(0.20f, 1.0f));
+                var dur = TimeSpan.FromMilliseconds(durationMs);
+
+                var trans = comp.CreateVector3KeyFrameAnimation();
+                trans.InsertKeyFrame(0f, Vector3.Zero);
+                trans.InsertKeyFrame(1f, new Vector3(dx, dy, 0f), ease);
+                trans.Duration = dur;
+                v.StartAnimation("Translation", trans);
+
+                var scale = comp.CreateVector3KeyFrameAnimation();
+                scale.InsertKeyFrame(0f, new Vector3(startScale, startScale, 1f));
+                scale.InsertKeyFrame(1f, new Vector3(0.24f, 0.24f, 1f), ease);
+                scale.Duration = dur;
+                v.StartAnimation("Scale", scale);
+
+                var op = comp.CreateScalarKeyFrameAnimation();
+                op.InsertKeyFrame(0f, 1f);
+                op.InsertKeyFrame(0.68f, 0.80f);
+                op.InsertKeyFrame(1f, 0f, ease);
+                op.Duration = dur;
+                v.StartAnimation("Opacity", op);
+            }
+            catch { }
+        }
+
+        /// <summary>分组卡片接收成员后的清脆弹性落定（120Hz GPU 弹簧回弹）。</summary>
+        public static void AnimatePopBounce(UIElement element, float fromScale = 0.90f, float widthHint = 0f, float heightHint = 0f)
+        {
+            try
+            {
+                Visual v = ElementCompositionPreview.GetElementVisual(element);
+                Compositor comp = v.Compositor;
+                float w = widthHint;
+                float h = heightHint;
+                if (element is FrameworkElement fe && fe.ActualWidth > 0 && fe.ActualHeight > 0)
+                {
+                    w = (float)fe.ActualWidth;
+                    h = (float)fe.ActualHeight;
+                }
+                if (w > 0 && h > 0) v.CenterPoint = new Vector3(w * 0.5f, h * 0.5f, 0f);
+
+                var anim = comp.CreateSpringVector3Animation();
+                anim.Target = "Scale";
+                anim.InitialValue = new Vector3(fromScale, fromScale, 1f);
+                anim.FinalValue = Vector3.One;
+                anim.DampingRatio = 0.58f;
+                anim.Period = TimeSpan.FromMilliseconds(44);
+                v.StartAnimation("Scale", anim);
+            }
+            catch { }
+        }
+
+        /// <summary>120Hz GPU 弹簧位移（供桌面网格与分组弹窗内部卡片让位复用）。</summary>
+        public static void AnimateSlotPosition(UIElement el, double targetX, double targetY, float damping = 0.76f, int periodMs = 46)
+        {
+            double curX = Canvas.GetLeft(el);
+            double curY = Canvas.GetTop(el);
+            if (double.IsNaN(curX)) curX = targetX;
+            if (double.IsNaN(curY)) curY = targetY;
+            Canvas.SetLeft(el, targetX);
+            Canvas.SetTop(el, targetY);
+            float dx = (float)(curX - targetX);
+            float dy = (float)(curY - targetY);
+            if (Math.Abs(dx) < 0.5f && Math.Abs(dy) < 0.5f) return;
+
+            try
+            {
+                Visual v = ElementCompositionPreview.GetElementVisual(el);
+                Compositor comp = v.Compositor;
+                ElementCompositionPreview.SetIsTranslationEnabled(el, true);
+                var anim = comp.CreateSpringVector3Animation();
+                anim.Target = "Translation";
+                anim.InitialValue = new Vector3(dx, dy, 0f);
+                anim.FinalValue = Vector3.Zero;
+                anim.DampingRatio = damping;
+                anim.Period = TimeSpan.FromMilliseconds(periodMs);
+                v.StartAnimation("Translation", anim);
             }
             catch { }
         }

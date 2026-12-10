@@ -1,74 +1,172 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Numerics;
 using Microsoft.UI;
-using Microsoft.UI.Composition.SystemBackdrops;
-using Microsoft.UI.Windowing;
+using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Windows.Graphics;
-using Windows.System;
-using WinRT.Interop;
 
 namespace TileDesk
 {
     /// <summary>
-    /// 100% 原生 WinUI 3 DesktopAcrylic 分组文件夹展开浮窗：
-    ///   · 微软官方 DesktopAcrylicBackdrop（与 Win11 26H2 系统菜单/开始菜单文件夹同源 GPU 亚克力）；
-    ///   · 支持行内重命名、组内拖拽排序、按住子卡拖出弹窗外松手精准移回桌面、原生 MenuFlyout 完整成员右键菜单。
+    /// 内嵌于 TileWallWindow 顶层的纯 GPU 合成毛玻璃分组浮层：
+    ///   · 彻底消除独立 Win32 DesktopAcrylic 窗口开关时的满尺寸黑框闪烁；
+    ///   · 背景共享主墙 1:1 物理对齐的磨砂壁纸纹理 + 半透明深色玻璃层，整块面板（背景+边框+图标）作为单一 Visual
+    ///     从源分组卡片 120Hz 弹簧绽放展开、收缩合拢回源卡片；
+    ///   · 完整保留组内 120Hz 弹簧让位排序、拖出弹窗显示虚拟卡片与桌面落点框、悬停自动开组选位、右键菜单与重命名。
     /// </summary>
-    internal sealed class GroupPopupWindow : Window
+    internal sealed class GroupPopupOverlay
     {
         private readonly TileWallWindow wall;
-        private readonly IntPtr hwnd;
-        private readonly AcrylicBackdropHandle backdrop;
-        private TileEntry group;
+        private readonly IntPtr wallHwnd;
+
+        private readonly Grid rootOverlay;
+        private readonly Border scrim;
+        private readonly Grid scrimBlurHost;
+        private readonly Image focusBlurImg;
+        private readonly TranslateTransform focusBlurShift;
+        private readonly Canvas panelCanvas;
+        private readonly Grid panelRoot;
+        private readonly Canvas blurClipCanvas;
+        private readonly Image blurBgImg;
+        private readonly TranslateTransform blurBgShift;
+        private readonly Border accentGlowBorder;
         private readonly TextBlock titleText;
-        private readonly TextBox titleEditor;
         private readonly TextBlock countBadge;
         private readonly TextBlock hintText;
-        private readonly VariableSizedWrapGrid itemsGrid;
+        private readonly ScrollViewer itemsScroller;
+        private readonly Canvas itemsCanvas;
+        private readonly Border memberDropSlot;
         private readonly List<Grid> memberCards = new List<Grid>();
 
+        private const double CardW = 94, CardH = 138, StepX = 104, StepY = 148, PadXY = 5;
+        private int gridCols = 2;
+
+        private TileEntry group;
+        private double panelLeft, panelTop, panelW, panelH;
+        private float animStartDx, animStartDy, animStartSx = 0.45f, animStartSy = 0.45f;
+        private Action<bool> setSourceCardVisible;
+
+        private bool isOpen;
         private bool isClosing;
-        private bool suppressDeactivateClose;
-        private readonly long openedTick;
+        private bool springLoadedMode;
+        private bool suppressDismiss;
+        private long openedTick;
         private readonly DispatcherTimer dismissTimer;
+        private DispatcherTimer closeRevealTimer;
+        private DispatcherTimer closeFinishTimer;
         private bool prevAnyMouseDown;
 
-        // 组内排序 / 拖出浮窗移回桌面状态
+        // 鼠标在分组内时渐入柔雾变暗、移出时渐出恢复清晰的 VSync 插值状态
+        private double focusCur;
+        private double focusTarget;
+        private bool focusAnimating;
+        private Stopwatch focusWatch;
+        private double lastFocusTickMs;
+        public Action<double> OnFocusAlphaChanged;
+
+        // 外部拖入（Spring-Loaded）选位状态
+        private int externalInsertIdx = -1;
+        private int lastDropSlotIdx = -1;
+
+        // 组内排序 / 拖出到桌面状态
         private bool pressDown;
         private bool draggingMember;
         private int dragIdx = -1;
         private int dropIdx = -1;
         private bool dragOutside;
+        private bool collapsedForDesktopDrop;
+        private long reenterGroupDwellMs;
+        private bool reenterHighlighted;
+        private bool externalPreviewActive;
         private Windows.Foundation.Point pressStart;
 
+        public UIElement Root => rootOverlay;
+        public bool IsOpen => isOpen;
+        public bool IsActive => isOpen || isClosing;
+        public bool IsSpringLoadedMode => isOpen && !isClosing && springLoadedMode;
         public string GroupPath => group?.Path;
 
-        public GroupPopupWindow(TileWallWindow wall, TileEntry groupEntry, int anchorScreenX, int anchorScreenY)
+        public GroupPopupOverlay(TileWallWindow wall, IntPtr wallHwnd)
         {
             this.wall = wall;
-            this.group = groupEntry;
-            openedTick = Environment.TickCount64;
+            this.wallHwnd = wallHwnd;
 
-            backdrop = AcrylicBackdropHandle.Attach(
-                this,
-                kind: DesktopAcrylicKind.Thin,
-                tintOpacity: 0.30f,
-                luminosityOpacity: 0.72f,
-                tintR: 28, tintG: 30, tintB: 36);
+            scrim = new Border
+            {
+                Background = new SolidColorBrush(Colors.Transparent)
+            };
+            scrim.PointerPressed += (s, e) =>
+            {
+                if (!springLoadedMode && !suppressDismiss && Environment.TickCount64 - openedTick > 140)
+                {
+                    e.Handled = true;
+                    Close();
+                }
+            };
 
-            var root = new Grid
+            // 全屏柔和散景 + 微暗幕（仅在鼠标位于分组面板内时 120Hz VSync 渐入，移出分组即渐出清晰）
+            focusBlurShift = new TranslateTransform();
+            focusBlurImg = new Image
+            {
+                Stretch = Stretch.Fill,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                RenderTransform = focusBlurShift,
+                IsHitTestVisible = false
+            };
+            var focusBlurCanvas = new Canvas { IsHitTestVisible = false };
+            focusBlurCanvas.Children.Add(focusBlurImg);
+            var focusDimLayer = new Border
+            {
+                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(82, 10, 12, 18)),
+                IsHitTestVisible = false
+            };
+            scrimBlurHost = new Grid
+            {
+                Opacity = 0,
+                IsHitTestVisible = false
+            };
+            scrimBlurHost.Children.Add(focusBlurCanvas);
+            scrimBlurHost.Children.Add(focusDimLayer);
+
+            // 1:1 屏幕对齐磨砂壁纸背景层（随整块面板一起缩放/位移/淡入淡出，零黑框）
+            blurBgShift = new TranslateTransform();
+            blurBgImg = new Image
+            {
+                Stretch = Stretch.Fill,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                RenderTransform = blurBgShift,
+                IsHitTestVisible = false
+            };
+            blurClipCanvas = new Canvas { IsHitTestVisible = false };
+            blurClipCanvas.Children.Add(blurBgImg);
+
+            var glassTint = new Border
+            {
+                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(168, 24, 27, 34)),
+                IsHitTestVisible = false
+            };
+
+            accentGlowBorder = new Border
+            {
+                IsHitTestVisible = false
+            };
+
+            var contentGrid = new Grid
             {
                 Padding = new Thickness(16, 14, 16, 12),
                 RowSpacing = 10,
                 RequestedTheme = ElementTheme.Dark
             };
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            contentGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            contentGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            contentGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             // 顶部标题栏
             var header = new Grid();
@@ -78,9 +176,10 @@ namespace TileDesk
             var left = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
             titleText = new TextBlock
             {
-                Text = group.Name ?? "新建文件夹",
+                Text = "新建文件夹",
                 FontSize = 16,
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Colors.White),
                 VerticalAlignment = VerticalAlignment.Center,
                 MaxWidth = 220,
                 TextTrimming = TextTrimming.CharacterEllipsis
@@ -93,20 +192,19 @@ namespace TileDesk
                 Padding = new Thickness(6, 3, 6, 3)
             };
             ToolTipService.SetToolTip(titleBtn, "点击重命名文件夹");
-            titleBtn.Click += (s, e) => BeginRename();
-
-            titleEditor = new TextBox
+            titleBtn.Click += async (s, e) =>
             {
-                MinWidth = 150,
-                MaxWidth = 220,
-                Visibility = Visibility.Collapsed
+                if (group == null) return;
+                suppressDismiss = true;
+                try
+                {
+                    string oldPath = group.Path;
+                    await wall.RenameEntryAsync(group);
+                    if (group != null && !string.Equals(group.Path, oldPath, StringComparison.OrdinalIgnoreCase))
+                        titleText.Text = group.Name ?? "新建文件夹";
+                }
+                finally { suppressDismiss = false; }
             };
-            titleEditor.KeyDown += (s, e) =>
-            {
-                if (e.Key == VirtualKey.Enter) { e.Handled = true; CommitRename(true); }
-                else if (e.Key == VirtualKey.Escape) { e.Handled = true; CommitRename(false); }
-            };
-            titleEditor.LostFocus += (s, e) => CommitRename(true);
 
             countBadge = new TextBlock
             {
@@ -116,7 +214,6 @@ namespace TileDesk
             };
 
             left.Children.Add(titleBtn);
-            left.Children.Add(titleEditor);
             left.Children.Add(countBadge);
             Grid.SetColumn(left, 0);
             header.Children.Add(left);
@@ -124,115 +221,195 @@ namespace TileDesk
             var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
             right.Children.Add(MakeIconBtn("\uE8DA", "在资源管理器中打开", () =>
             {
-                string p = group.Path;
-                SafeClose();
-                Native.OpenFileOrFolder(p);
+                string p = group?.Path;
+                Close();
+                if (!string.IsNullOrEmpty(p)) Native.OpenFileOrFolder(p);
             }));
             right.Children.Add(MakeIconBtn("\uE89F", "解散分组（将文件移回桌面）", () =>
             {
-                string p = group.Path;
-                SafeClose();
-                wall.DissolveFolder(p);
+                string p = group?.Path;
+                Close();
+                if (!string.IsNullOrEmpty(p)) wall.DissolveFolder(p);
             }));
-            right.Children.Add(MakeIconBtn("\uE8BB", "关闭 (Esc)", SafeClose));
+            right.Children.Add(MakeIconBtn("\uE8BB", "关闭 (Esc)", () => Close()));
             Grid.SetColumn(right, 1);
             header.Children.Add(right);
 
             Grid.SetRow(header, 0);
-            root.Children.Add(header);
+            contentGrid.Children.Add(header);
 
-            itemsGrid = new VariableSizedWrapGrid
+            itemsCanvas = new Canvas { Background = new SolidColorBrush(Colors.Transparent) };
+            memberDropSlot = new Border
             {
-                Orientation = Orientation.Horizontal,
-                ItemWidth = 104,
-                ItemHeight = 148,
-                MaximumRowsOrColumns = 3
+                Width = CardW,
+                Height = CardH,
+                CornerRadius = new CornerRadius(9),
+                BorderThickness = new Thickness(2),
+                BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(225, 110, 178, 255)),
+                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(34, 110, 178, 255)),
+                Visibility = Visibility.Collapsed,
+                IsHitTestVisible = false
             };
-            var scroller = new ScrollViewer
+
+            itemsScroller = new ScrollViewer
             {
-                Content = itemsGrid,
+                Content = itemsCanvas,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 MaxHeight = 460
             };
-            Grid.SetRow(scroller, 1);
-            root.Children.Add(scroller);
+            Grid.SetRow(itemsScroller, 1);
+            contentGrid.Children.Add(itemsScroller);
 
             hintText = new TextBlock
             {
                 Text = "拖出弹窗可移回桌面 · 组内拖拽可排序 · 点击标题重命名",
                 FontSize = 11.5,
-                Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(155, 210, 218, 232)),
+                Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(165, 212, 220, 234)),
                 HorizontalAlignment = HorizontalAlignment.Center
             };
             Grid.SetRow(hintText, 2);
-            root.Children.Add(hintText);
+            contentGrid.Children.Add(hintText);
 
-            root.KeyDown += (s, e) =>
+            // 边框单独叠在最顶层且 panelRoot 自身 BorderThickness=0，彻底避免内缩 1px 导致毛玻璃底板与边线错位
+            var crispBorder = new Border
             {
-                if (e.Key == VirtualKey.Escape && titleEditor.Visibility != Visibility.Visible)
-                {
-                    e.Handled = true;
-                    SafeClose();
-                }
-            };
-
-            var outerFrame = new Border
-            {
-                CornerRadius = new CornerRadius(8),
-                BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(26, 255, 255, 255)),
+                CornerRadius = new CornerRadius(14),
+                BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(46, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Child = root
+                IsHitTestVisible = false
             };
 
-            Content = outerFrame;
-            hwnd = WindowNative.GetWindowHandle(this);
-
-            PopulateMembers();
-            ConfigureWindow(anchorScreenX, anchorScreenY);
-
-            Activated += (s, e) =>
+            panelRoot = new Grid
             {
-                if (e.WindowActivationState == WindowActivationState.Deactivated &&
-                    Environment.TickCount64 - openedTick > 180 &&
-                    !suppressDeactivateClose && !draggingMember)
-                    SafeClose();
+                CornerRadius = new CornerRadius(14),
+                RequestedTheme = ElementTheme.Dark
             };
+            panelRoot.Children.Add(blurClipCanvas);
+            panelRoot.Children.Add(glassTint);
+            panelRoot.Children.Add(accentGlowBorder);
+            panelRoot.Children.Add(contentGrid);
+            panelRoot.Children.Add(crispBorder);
+            panelRoot.PointerPressed += (s, e) => e.Handled = true;
 
-            // 外部点击兜底关闭（与 AcrylicMenuWindow 一致：点击桌面空白或任务栏也能可靠收起）
-            prevAnyMouseDown = IsAnyMouseButtonDown();
+            panelCanvas = new Canvas();
+            panelCanvas.Children.Add(panelRoot);
+
+            rootOverlay = new Grid
+            {
+                Visibility = Visibility.Collapsed,
+                RequestedTheme = ElementTheme.Dark
+            };
+            rootOverlay.Children.Add(scrimBlurHost);
+            rootOverlay.Children.Add(scrim);
+            rootOverlay.Children.Add(panelCanvas);
+
+            // 监听 Esc 键与点击其他应用/任务栏，及时丝滑收起分组
             dismissTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(32) };
-            dismissTimer.Tick += (s, e) =>
-            {
-                if (isClosing) { dismissTimer.Stop(); return; }
-                bool down = IsAnyMouseButtonDown();
-                if (down && !prevAnyMouseDown &&
-                    Environment.TickCount64 - openedTick > 180 &&
-                    !suppressDeactivateClose && !draggingMember)
-                {
-                    if (Native.GetCursorPos(out POINT cur) && Native.GetWindowRect(hwnd, out RECT rc))
-                    {
-                        bool inside = cur.X >= rc.Left && cur.X < rc.Right && cur.Y >= rc.Top && cur.Y < rc.Bottom;
-                        if (!inside) SafeClose();
-                    }
-                }
-                prevAnyMouseDown = down;
-            };
-            dismissTimer.Start();
-
-            Closed += (s, e) =>
-            {
-                dismissTimer?.Stop();
-                backdrop?.Dispose();
-            };
+            dismissTimer.Tick += OnDismissTick;
         }
 
         private static bool IsAnyMouseButtonDown() =>
             Native.KeyDown(Native.VK_LBUTTON) || Native.KeyDown(Native.VK_RBUTTON) || Native.KeyDown(Native.VK_MBUTTON);
 
-        public void ShowAndFocus()
+        private void SetFocusTarget(double target)
         {
-            Activate();
-            Native.SetForegroundWindow(hwnd);
+            target = Math.Clamp(target, 0.0, 1.0);
+            if (Math.Abs(focusTarget - target) < 0.001) return;
+            focusTarget = target;
+            if (!focusAnimating)
+            {
+                focusAnimating = true;
+                focusWatch = Stopwatch.StartNew();
+                lastFocusTickMs = 0;
+                CompositionTarget.Rendering += OnFocusAnimFrame;
+            }
+        }
+
+        private void StopFocusAnim(bool resetToZero)
+        {
+            if (focusAnimating)
+            {
+                focusAnimating = false;
+                CompositionTarget.Rendering -= OnFocusAnimFrame;
+            }
+            if (resetToZero)
+            {
+                focusTarget = 0.0;
+                if (focusCur > 0.0001)
+                {
+                    focusCur = 0.0;
+                    scrimBlurHost.Opacity = 0.0;
+                    OnFocusAlphaChanged?.Invoke(0.0);
+                }
+            }
+        }
+
+        private void OnFocusAnimFrame(object sender, object e)
+        {
+            double nowMs = focusWatch?.Elapsed.TotalMilliseconds ?? 0;
+            double dt = Math.Clamp((nowMs - lastFocusTickMs) / 1000.0, 0.001, 0.05);
+            lastFocusTickMs = nowMs;
+
+            // 渐入 210ms / 渐出 185ms，SmoothStep 曲线柔和呼吸不生硬
+            double rate = focusTarget > focusCur ? (1.0 / 0.21) : (1.0 / 0.185);
+            double delta = focusTarget - focusCur;
+            double step = rate * dt;
+            if (Math.Abs(delta) <= step)
+            {
+                focusCur = focusTarget;
+                focusAnimating = false;
+                CompositionTarget.Rendering -= OnFocusAnimFrame;
+            }
+            else
+            {
+                focusCur += Math.Sign(delta) * step;
+            }
+
+            double eased = focusCur * focusCur * (3.0 - 2.0 * focusCur);
+            scrimBlurHost.Opacity = eased * 0.78;
+            OnFocusAlphaChanged?.Invoke(eased);
+        }
+
+        private void OnDismissTick(object sender, object e)
+        {
+            if (!isOpen || isClosing) { dismissTimer.Stop(); return; }
+            if (collapsedForDesktopDrop && reenterHighlighted && Environment.TickCount64 - reenterGroupDwellMs >= 260)
+            {
+                ReopenPanelFromDesktopDrop();
+                return;
+            }
+            if (springLoadedMode || suppressDismiss || draggingMember || collapsedForDesktopDrop) return;
+
+            // 仅在非拖拽且分组面板处于展开态时，实时感知鼠标是否在面板内以切换景深虚化
+            if (Native.GetCursorPos(out POINT hoverPt))
+            {
+                bool inPanel = IsScreenPointInPanel(hoverPt.X, hoverPt.Y, marginDip: 0);
+                SetFocusTarget(inPanel ? 1.0 : 0.0);
+            }
+
+            if (Environment.TickCount64 - openedTick < 180)
+            {
+                prevAnyMouseDown = IsAnyMouseButtonDown();
+                return;
+            }
+
+            if (Native.KeyDown(0x1B)) // VK_ESCAPE
+            {
+                Close();
+                return;
+            }
+
+            bool down = IsAnyMouseButtonDown();
+            if (down && !prevAnyMouseDown)
+            {
+                if (Native.GetCursorPos(out POINT cur) && !IsScreenPointInPanel(cur.X, cur.Y, marginDip: 2))
+                {
+                    Close();
+                    return;
+                }
+            }
+            prevAnyMouseDown = down;
         }
 
         private static Button MakeIconBtn(string glyph, string tip, Action onClick)
@@ -251,66 +428,404 @@ namespace TileDesk
             return btn;
         }
 
-        private void BeginRename()
+        public void SyncBlurTexture(ImageSource blurSource, ImageSource focusBlurSource, double wallDipW, double wallDipH, double winLeftDip, double winTopDip)
         {
-            titleEditor.Text = titleText.Text;
-            titleText.Visibility = Visibility.Collapsed;
-            titleEditor.Visibility = Visibility.Visible;
-            titleEditor.Focus(FocusState.Programmatic);
-            titleEditor.SelectAll();
+            if (blurSource != null)
+            {
+                blurBgImg.Width = wallDipW;
+                blurBgImg.Height = wallDipH;
+                blurBgImg.Source = blurSource;
+            }
+            blurBgShift.X = -(winLeftDip + panelLeft);
+            blurBgShift.Y = -(winTopDip + panelTop);
+
+            ImageSource bgFocus = focusBlurSource ?? blurSource;
+            if (bgFocus != null)
+            {
+                focusBlurImg.Width = wallDipW;
+                focusBlurImg.Height = wallDipH;
+                focusBlurImg.Source = bgFocus;
+            }
+            focusBlurShift.X = -winLeftDip;
+            focusBlurShift.Y = -winTopDip;
         }
 
-        private void CommitRename(bool save)
+        /// <summary>从源分组卡片的位置和尺寸 120Hz 丝滑绽放展开（同一 GPU 合成树，彻底零黑框闪烁）。</summary>
+        public void Open(
+            TileEntry groupEntry,
+            double srcLeft, double srcTop, double srcW, double srcH,
+            double viewW, double viewH,
+            ImageSource blurSource, ImageSource focusBlurSource, double wallDipW, double wallDipH, double winLeftDip, double winTopDip,
+            Windows.UI.Color accent,
+            bool springLoaded = false,
+            Action<bool> onSourceCardVisible = null)
         {
-            if (titleEditor.Visibility != Visibility.Visible) return;
-            string next = (titleEditor.Text ?? "").Trim();
-            titleEditor.Visibility = Visibility.Collapsed;
-            titleText.Visibility = Visibility.Visible;
-            if (save && !string.IsNullOrEmpty(next) && next != titleText.Text)
+            if (groupEntry == null) return;
+
+            // 若上次正在收起，先立刻复位
+            CancelPendingCloseTimers();
+            if (setSourceCardVisible != null)
             {
-                if (wall.RenameFolder(group.Path, next, out string newPath))
+                setSourceCardVisible(true);
+                setSourceCardVisible = null;
+            }
+
+            group = groupEntry;
+            springLoadedMode = springLoaded;
+            externalInsertIdx = -1;
+            lastDropSlotIdx = -1;
+            collapsedForDesktopDrop = false;
+            reenterGroupDwellMs = 0;
+            reenterHighlighted = false;
+            suppressDismiss = false;
+            isClosing = false;
+            isOpen = true;
+            openedTick = Environment.TickCount64;
+            setSourceCardVisible = onSourceCardVisible;
+
+            titleText.Text = group.Name ?? "新建文件夹";
+            hintText.Text = springLoaded
+                ? "拖到组内任意位置松手插入 · 移出弹窗外自动关闭"
+                : "拖出弹窗可移回桌面 · 组内拖拽可排序 · 点击标题重命名";
+
+            accentGlowBorder.Background = new RadialGradientBrush
+            {
+                GradientStops =
                 {
-                    group.Path = newPath;
-                    group.Name = next;
-                    titleText.Text = next;
+                    new GradientStop { Color = Windows.UI.Color.FromArgb(30, accent.R, accent.G, accent.B), Offset = 0 },
+                    new GradientStop { Color = Windows.UI.Color.FromArgb(0, accent.R, accent.G, accent.B), Offset = 1 }
+                }
+            };
+            memberDropSlot.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(225, accent.R, accent.G, accent.B));
+            memberDropSlot.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(36, accent.R, accent.G, accent.B));
+
+            int n = group.GroupMembers?.Count ?? 0;
+            int layoutN = springLoaded ? n + 1 : n;
+            int cols = layoutN == 0 ? 1 : (layoutN <= 6 ? Math.Max(2, Math.Min(3, layoutN)) : 4);
+            int rows = layoutN == 0 ? 1 : Math.Min(3, (int)Math.Ceiling(layoutN / (double)cols));
+            panelW = layoutN == 0 ? 310 : cols * StepX + 36;
+            panelH = layoutN == 0 ? 195 : rows * StepY + 96;
+
+            double srcCx = srcLeft + srcW * 0.5;
+            double srcCy = srcTop + srcH * 0.5;
+            double safeViewW = Math.Max(panelW + 32, viewW);
+            double safeViewH = Math.Max(panelH + 124, viewH);
+            panelLeft = Math.Clamp(srcCx - panelW * 0.5, 16, safeViewW - panelW - 16);
+            panelTop = Math.Clamp(srcCy - panelH * 0.5, 16, Math.Max(16, safeViewH - panelH - 108));
+
+            panelRoot.Width = panelW;
+            panelRoot.Height = panelH;
+            blurClipCanvas.Width = panelW;
+            blurClipCanvas.Height = panelH;
+            Canvas.SetLeft(panelRoot, panelLeft);
+            Canvas.SetTop(panelRoot, panelTop);
+            SyncBlurTexture(blurSource, focusBlurSource, wallDipW, wallDipH, winLeftDip, winTopDip);
+
+            double dstCx = panelLeft + panelW * 0.5;
+            double dstCy = panelTop + panelH * 0.5;
+            animStartDx = (float)(srcCx - dstCx);
+            animStartDy = (float)(srcCy - dstCy);
+            animStartSx = (float)Math.Clamp(srcW / panelW, 0.34, 0.85);
+            animStartSy = (float)Math.Clamp(srcH / panelH, 0.34, 0.85);
+
+            PopulateMembers();
+
+            // 悬停弹开态下不拦鼠标穿透（交由主墙拖拽状态机），普通打开态启用透明遮罩点击即关
+            scrim.IsHitTestVisible = !springLoaded;
+            panelRoot.IsHitTestVisible = !springLoaded;
+            rootOverlay.Visibility = Visibility.Visible;
+
+            setSourceCardVisible?.Invoke(false);
+            PlayOpenAnimation();
+
+            // 打开瞬间若鼠标已在面板内，立刻渐入柔和景深虚化；否则保持清晰直至鼠标移入
+            bool cursorInside = Native.GetCursorPos(out POINT openPt) && IsScreenPointInPanel(openPt.X, openPt.Y, marginDip: 0);
+            SetFocusTarget(cursorInside ? 1.0 : 0.0);
+
+            prevAnyMouseDown = IsAnyMouseButtonDown();
+            if (!springLoaded) dismissTimer.Start();
+        }
+
+        private void PlayOpenAnimation()
+        {
+            try
+            {
+                Visual v = ElementCompositionPreview.GetElementVisual(panelRoot);
+                Compositor comp = v.Compositor;
+                ElementCompositionPreview.SetIsTranslationEnabled(panelRoot, true);
+                v.CenterPoint = new Vector3((float)(panelW * 0.5), (float)(panelH * 0.5), 0f);
+
+                var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.16f, 1f), new Vector2(0.30f, 1f));
+
+                var scale = comp.CreateSpringVector3Animation();
+                scale.Target = "Scale";
+                scale.InitialValue = new Vector3(animStartSx, animStartSy, 1f);
+                scale.FinalValue = Vector3.One;
+                scale.DampingRatio = 0.82f;
+                scale.Period = TimeSpan.FromMilliseconds(42);
+                v.StartAnimation("Scale", scale);
+
+                var trans = comp.CreateSpringVector3Animation();
+                trans.Target = "Translation";
+                trans.InitialValue = new Vector3(animStartDx, animStartDy, 0f);
+                trans.FinalValue = Vector3.Zero;
+                trans.DampingRatio = 0.84f;
+                trans.Period = TimeSpan.FromMilliseconds(42);
+                v.StartAnimation("Translation", trans);
+
+                var op = comp.CreateScalarKeyFrameAnimation();
+                op.InsertKeyFrame(0f, 0.20f);
+                op.InsertKeyFrame(1f, 1f, ease);
+                op.Duration = TimeSpan.FromMilliseconds(115);
+                v.StartAnimation("Opacity", op);
+
+                int staggerCount = Math.Min(memberCards.Count, 12);
+                for (int i = 0; i < staggerCount; i++)
+                {
+                    if (draggingMember && i == dragIdx) continue;
+                    Visual cv = ElementCompositionPreview.GetElementVisual(memberCards[i]);
+                    var cOp = comp.CreateScalarKeyFrameAnimation();
+                    cOp.InsertKeyFrame(0f, 0f);
+                    cOp.InsertKeyFrame(1f, 1f, ease);
+                    cOp.DelayTime = TimeSpan.FromMilliseconds(20 + 14 * i);
+                    cOp.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
+                    cOp.Duration = TimeSpan.FromMilliseconds(130);
+                    cv.StartAnimation("Opacity", cOp);
                 }
             }
+            catch { }
+        }
+
+        public void Close(bool immediate = false)
+        {
+            if (!isOpen && !isClosing) return;
+            if (isClosing)
+            {
+                if (immediate) FinishCloseNow();
+                return;
+            }
+
+            if (externalPreviewActive)
+            {
+                externalPreviewActive = false;
+                wall.EndExternalMemberDrag(group?.Path, null, commitToDesktop: false, 0, 0);
+            }
+
+            isOpen = false;
+            isClosing = true;
+            springLoadedMode = false;
+            dismissTimer.Stop();
+            scrim.IsHitTestVisible = false;
+            panelRoot.IsHitTestVisible = false;
+
+            if (immediate)
+            {
+                StopFocusAnim(resetToZero: true);
+                FinishCloseNow();
+                return;
+            }
+
+            SetFocusTarget(0.0);
+            try
+            {
+                Visual v = ElementCompositionPreview.GetElementVisual(panelRoot);
+                Compositor comp = v.Compositor;
+                ElementCompositionPreview.SetIsTranslationEnabled(panelRoot, true);
+                v.CenterPoint = new Vector3((float)(panelW * 0.5), (float)(panelH * 0.5), 0f);
+
+                var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0f), new Vector2(0.2f, 1f));
+                var dur = TimeSpan.FromMilliseconds(180);
+
+                var scale = comp.CreateVector3KeyFrameAnimation();
+                scale.InsertKeyFrame(1f, new Vector3(animStartSx, animStartSy, 1f), ease);
+                scale.Duration = dur;
+                v.StartAnimation("Scale", scale);
+
+                var trans = comp.CreateVector3KeyFrameAnimation();
+                trans.InsertKeyFrame(1f, new Vector3(animStartDx, animStartDy, 0f), ease);
+                trans.Duration = dur;
+                v.StartAnimation("Translation", trans);
+
+                var op = comp.CreateScalarKeyFrameAnimation();
+                op.InsertKeyFrame(0f, 1f);
+                op.InsertKeyFrame(0.55f, 0.92f);
+                op.InsertKeyFrame(1f, 0f, ease);
+                op.Duration = dur;
+                v.StartAnimation("Opacity", op);
+            }
+            catch { }
+
+            CancelPendingCloseTimers();
+            closeRevealTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(125) };
+            closeRevealTimer.Tick += (s, e) =>
+            {
+                closeRevealTimer?.Stop();
+                setSourceCardVisible?.Invoke(true);
+            };
+            closeRevealTimer.Start();
+
+            closeFinishTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(190) };
+            closeFinishTimer.Tick += (s, e) => FinishCloseNow();
+            closeFinishTimer.Start();
+        }
+
+        private void CancelPendingCloseTimers()
+        {
+            closeRevealTimer?.Stop();
+            closeRevealTimer = null;
+            closeFinishTimer?.Stop();
+            closeFinishTimer = null;
+        }
+
+        private void FinishCloseNow()
+        {
+            CancelPendingCloseTimers();
+            dismissTimer.Stop();
+            StopFocusAnim(resetToZero: true);
+            isOpen = false;
+            isClosing = false;
+            springLoadedMode = false;
+            externalInsertIdx = -1;
+            lastDropSlotIdx = -1;
+            rootOverlay.Visibility = Visibility.Collapsed;
+
+            try
+            {
+                Visual v = ElementCompositionPreview.GetElementVisual(panelRoot);
+                v.Scale = Vector3.One;
+                v.Opacity = 1f;
+                ElementCompositionPreview.SetIsTranslationEnabled(panelRoot, true);
+                v.Properties.InsertVector3("Translation", Vector3.Zero);
+            }
+            catch { }
+
+            setSourceCardVisible?.Invoke(true);
+            setSourceCardVisible = null;
+            wall.OnGroupOverlayClosed();
         }
 
         public void RefreshGroup(TileEntry updated)
         {
-            if (isClosing) return;
-            if (updated == null) { SafeClose(); return; }
+            if (!isOpen || isClosing) return;
+            if (updated == null) { Close(); return; }
             group = updated;
-            if (titleEditor.Visibility != Visibility.Visible) titleText.Text = group.Name ?? "新建文件夹";
+            titleText.Text = group.Name ?? "新建文件夹";
             PopulateMembers();
+        }
+
+        private bool IsScreenPointInPanel(int screenX, int screenY, double marginDip)
+        {
+            POINT cl = new POINT { X = screenX, Y = screenY };
+            Native.ScreenToClient(wallHwnd, ref cl);
+            double sc = Native.GetWindowScale(wallHwnd);
+            double dipX = cl.X / sc;
+            double dipY = cl.Y / sc;
+            return dipX >= panelLeft - marginDip && dipX <= panelLeft + panelW + marginDip &&
+                   dipY >= panelTop - marginDip && dipY <= panelTop + panelH + marginDip;
+        }
+
+        public bool IsPointInSafeZone(int screenX, int screenY, double marginDip = 40)
+            => isOpen && !isClosing && IsScreenPointInPanel(screenX, screenY, marginDip);
+
+        /// <summary>外部卡片拖入分组中：实时计算目标插入位并驱动组内卡片 120Hz 弹簧退让。</summary>
+        public void UpdateExternalDropHover(int screenX, int screenY, out bool insidePopup, out int insertIdx)
+        {
+            insidePopup = false;
+            insertIdx = -1;
+            if (!isOpen || isClosing) return;
+
+            POINT cl = new POINT { X = screenX, Y = screenY };
+            Native.ScreenToClient(wallHwnd, ref cl);
+            double sc = Native.GetWindowScale(wallHwnd);
+            double dipX = cl.X / sc;
+            double dipY = cl.Y / sc;
+
+            insidePopup = dipX >= panelLeft - 8 && dipX <= panelLeft + panelW + 8 &&
+                          dipY >= panelTop - 8 && dipY <= panelTop + panelH + 8;
+
+            int nextIdx = -1;
+            if (insidePopup)
+            {
+                double canvasX = dipX - panelLeft - 16.0;
+                double canvasY = dipY - panelTop - 56.0 + itemsScroller.VerticalOffset;
+                int count = memberCards.Count;
+                int c = Math.Clamp((int)Math.Floor(canvasX / StepX), 0, Math.Max(0, gridCols - 1));
+                int r = Math.Max(0, (int)Math.Floor(canvasY / StepY));
+                nextIdx = Math.Clamp(r * gridCols + c, 0, count);
+                hintText.Text = $"松手插入第 {nextIdx + 1} 位 · 移出弹窗外自动关闭";
+            }
+            else
+            {
+                hintText.Text = "移回弹窗内可选择插入位置 · 继续移开将关闭分组";
+            }
+
+            insertIdx = nextIdx;
+            SetFocusTarget(insidePopup ? 1.0 : 0.0);
+            if (nextIdx != externalInsertIdx)
+            {
+                externalInsertIdx = nextIdx;
+                LayoutMembers(animate: true);
+            }
+        }
+
+        /// <summary>外部卡片松手插入后：转为正常可交互打开态，并对新插入卡片播放弹性落定。</summary>
+        public void CommitExternalDrop(TileEntry updatedGroup, int insertedIndex, Action<bool> updatedSourceVisibility)
+        {
+            if (!isOpen || isClosing) return;
+            springLoadedMode = false;
+            externalInsertIdx = -1;
+            lastDropSlotIdx = -1;
+            group = updatedGroup ?? group;
+            openedTick = Environment.TickCount64;
+            setSourceCardVisible = updatedSourceVisibility;
+            setSourceCardVisible?.Invoke(false);
+
+            scrim.IsHitTestVisible = true;
+            panelRoot.IsHitTestVisible = true;
+            hintText.Text = "拖出弹窗可移回桌面 · 组内拖拽可排序 · 点击标题重命名";
+
+            PopulateMembers();
+            if (insertedIndex >= 0 && insertedIndex < memberCards.Count)
+                TileCardFactory.AnimatePopBounce(memberCards[insertedIndex], 0.84f, (float)CardW, (float)CardH);
+
+            bool inPanelNow = Native.GetCursorPos(out POINT pNow) && IsScreenPointInPanel(pNow.X, pNow.Y, marginDip: 0);
+            SetFocusTarget(inPanelNow ? 1.0 : 0.0);
+
+            prevAnyMouseDown = IsAnyMouseButtonDown();
+            if (!dismissTimer.IsEnabled) dismissTimer.Start();
         }
 
         public void PopulateMembers()
         {
-            itemsGrid.Children.Clear();
+            itemsCanvas.Children.Clear();
             memberCards.Clear();
-            var list = group.GroupMembers ?? new List<TileEntry>();
-            countBadge.Text = list.Count + " 项";
-            itemsGrid.MaximumRowsOrColumns = list.Count <= 6 ? Math.Max(2, Math.Min(3, list.Count)) : 4;
+            lastDropSlotIdx = -1;
+            memberDropSlot.Visibility = Visibility.Collapsed;
 
-            if (list.Count == 0)
+            var list = group?.GroupMembers ?? new List<TileEntry>();
+            countBadge.Text = list.Count + " 项";
+            int layoutN = springLoadedMode ? list.Count + 1 : list.Count;
+            gridCols = layoutN == 0 ? 1 : (layoutN <= 6 ? Math.Max(2, Math.Min(3, layoutN)) : 4);
+
+            itemsCanvas.Children.Add(memberDropSlot);
+
+            if (list.Count == 0 && !springLoadedMode)
             {
-                itemsGrid.ItemWidth = 260;
-                itemsGrid.ItemHeight = 110;
-                itemsGrid.Children.Add(new TextBlock
+                itemsCanvas.Width = 260;
+                itemsCanvas.Height = 110;
+                var emptyTxt = new TextBlock
                 {
                     Text = "空文件夹（可将桌面磁贴拖入）",
+                    Width = 260,
                     FontSize = 13,
-                    Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(170, 220, 225, 235)),
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                });
+                    TextAlignment = TextAlignment.Center,
+                    Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(170, 220, 225, 235))
+                };
+                Canvas.SetLeft(emptyTxt, 0);
+                Canvas.SetTop(emptyTxt, 44);
+                itemsCanvas.Children.Add(emptyTxt);
                 return;
             }
-
-            itemsGrid.ItemWidth = 104;
-            itemsGrid.ItemHeight = 148;
 
             for (int idx = 0; idx < list.Count; idx++)
             {
@@ -318,9 +833,8 @@ namespace TileDesk
                 int capIdx = idx;
                 var card = new Grid
                 {
-                    Width = 94,
-                    Height = 138,
-                    Margin = new Thickness(5),
+                    Width = CardW,
+                    Height = CardH,
                     CornerRadius = new CornerRadius(9),
                     Background = new SolidColorBrush(Windows.UI.Color.FromArgb(24, 255, 255, 255)),
                     BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(30, 255, 255, 255)),
@@ -375,21 +889,23 @@ namespace TileDesk
                 card.RightTapped += (s, e) =>
                 {
                     e.Handled = true;
-                    suppressDeactivateClose = true;
-                    AcrylicMenuWindow.ShowAtCursor(BuildMemberMenuItems(m), () => suppressDeactivateClose = false);
+                    suppressDismiss = true;
+                    AcrylicMenuWindow.ShowAtCursor(BuildMemberMenuItems(m), () => suppressDismiss = false);
                 };
 
-                card.PointerEntered += (s, e) => { if (!draggingMember) TileCardFactory.AnimateSpringScale(card, 1.045f, -2f); };
-                card.PointerExited += (s, e) => { if (!draggingMember) TileCardFactory.AnimateSpringScale(card, 1.0f, 0f); };
+                card.PointerEntered += (s, e) => { if (!draggingMember && !springLoadedMode) TileCardFactory.AnimateSpringScale(card, 1.045f, -2f); };
+                card.PointerExited += (s, e) => { if (!draggingMember && !springLoadedMode) TileCardFactory.AnimateSpringScale(card, 1.0f, 0f); };
 
                 card.PointerPressed += (s, e) =>
                 {
-                    var pt = e.GetCurrentPoint(itemsGrid);
+                    if (springLoadedMode) return;
+                    var pt = e.GetCurrentPoint(itemsCanvas);
                     if (!pt.Properties.IsLeftButtonPressed) return;
+                    e.Handled = true;
                     pressDown = true;
                     draggingMember = false;
                     dragIdx = capIdx;
-                    dropIdx = -1;
+                    dropIdx = capIdx;
                     dragOutside = false;
                     pressStart = pt.Position;
                     card.CapturePointer(e.Pointer);
@@ -398,46 +914,81 @@ namespace TileDesk
                 card.PointerMoved += (s, e) =>
                 {
                     if (!pressDown || dragIdx != capIdx) return;
-                    var pt = e.GetCurrentPoint(itemsGrid);
+                    var pt = e.GetCurrentPoint(itemsCanvas);
                     if (!pt.Properties.IsLeftButtonPressed) { ResetMemberDrag(card, e.Pointer); return; }
 
                     if (!draggingMember)
                     {
                         if (Math.Abs(pt.Position.X - pressStart.X) < 8 && Math.Abs(pt.Position.Y - pressStart.Y) < 8) return;
                         draggingMember = true;
-                        card.Opacity = 0.35;
+                        card.Opacity = 0.0;
+                        Native.GetCursorPos(out POINT startScr);
+                        externalPreviewActive = true;
+                        wall.BeginExternalMemberDrag(m, startScr.X, startScr.Y);
+                        LayoutMembers(animate: true);
                     }
 
                     Native.GetCursorPos(out POINT scrPt);
-                    bool inside = Native.GetWindowRect(hwnd, out RECT wr) &&
-                                  scrPt.X >= wr.Left && scrPt.X < wr.Right && scrPt.Y >= wr.Top && scrPt.Y < wr.Bottom;
-                    dragOutside = !inside;
-
-                    for (int k = 0; k < memberCards.Count; k++)
+                    if (!collapsedForDesktopDrop)
                     {
-                        if (k == dragIdx) continue;
-                        memberCards[k].BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(30, 255, 255, 255));
-                        memberCards[k].BorderThickness = new Thickness(1);
-                    }
-
-                    if (dragOutside)
-                    {
-                        dropIdx = -1;
-                        hintText.Text = $"松手将「{m.Name}」移出分组并放回桌面";
-                    }
-                    else
-                    {
-                        int hit = HitMemberSlot(pt.Position);
-                        dropIdx = hit;
-                        if (hit >= 0 && hit != dragIdx && hit < memberCards.Count)
+                        bool inside = IsScreenPointInPanel(scrPt.X, scrPt.Y, marginDip: 14);
+                        if (!inside)
                         {
-                            memberCards[hit].BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(235, 76, 154, 255));
-                            memberCards[hit].BorderThickness = new Thickness(2);
-                            hintText.Text = $"松手调整到第 {hit + 1} 位";
+                            // 明确拖出分组外：先在桌面迷你分组卡中隐藏手中成员，再将分组面板丝滑缩回原分组卡片
+                            collapsedForDesktopDrop = true;
+                            dragOutside = true;
+                            dropIdx = -1;
+                            SetFocusTarget(0.0);
+                            wall.SetGroupDraggingOutMember(group.Path, m);
+                            CollapsePanelForDesktopDrop();
+                            wall.UpdateExternalMemberDrag(scrPt.X, scrPt.Y, showDesktopDropTarget: true);
                         }
                         else
                         {
-                            hintText.Text = "继续拖出弹窗外可移回桌面 · 拖到其他卡片可排序";
+                            dragOutside = false;
+                            wall.UpdateExternalMemberDrag(scrPt.X, scrPt.Y, showDesktopDropTarget: false);
+                            SetFocusTarget(1.0);
+                            int hit = CalcSlotIndexFromCanvasPos(pt.Position, memberCards.Count - 1);
+                            if (hit != dropIdx)
+                            {
+                                dropIdx = hit;
+                                LayoutMembers(animate: true);
+                            }
+                            hintText.Text = hit != dragIdx
+                                ? $"松手调整到第 {hit + 1} 位 · 拖出弹窗外可放回桌面"
+                                : "继续拖出弹窗外可移回桌面 · 拖到其他位置可实时让位排序";
+                        }
+                    }
+                    else
+                    {
+                        // 已收起准备放桌面时：若拖回原分组卡片上，亮起光环并在悬停 260ms 后重新绽放展开供反悔选位
+                        bool onSourceGroup = wall.IsScreenPointOnGroupCard(group.Path, scrPt.X, scrPt.Y);
+                        if (onSourceGroup)
+                        {
+                            if (!reenterHighlighted)
+                            {
+                                reenterHighlighted = true;
+                                reenterGroupDwellMs = Environment.TickCount64;
+                                wall.SetGroupCardReenterHighlight(group.Path, true);
+                            }
+                            wall.UpdateExternalMemberDrag(scrPt.X, scrPt.Y, showDesktopDropTarget: false);
+                            if (Environment.TickCount64 - reenterGroupDwellMs >= 260)
+                            {
+                                ReopenPanelFromDesktopDrop();
+                                int hit = CalcSlotIndexFromCanvasPos(pt.Position, memberCards.Count - 1);
+                                dropIdx = hit;
+                                LayoutMembers(animate: true);
+                            }
+                        }
+                        else
+                        {
+                            if (reenterHighlighted)
+                            {
+                                reenterHighlighted = false;
+                                reenterGroupDwellMs = 0;
+                                wall.SetGroupCardReenterHighlight(group.Path, false);
+                            }
+                            wall.UpdateExternalMemberDrag(scrPt.X, scrPt.Y, showDesktopDropTarget: true);
                         }
                     }
                 };
@@ -445,62 +996,236 @@ namespace TileDesk
                 card.PointerReleased += (s, e) =>
                 {
                     if (!pressDown || dragIdx != capIdx) return;
+                    e.Handled = true;
                     bool wasDrag = draggingMember;
-                    bool outWin = dragOutside;
+                    bool outWin = dragOutside || collapsedForDesktopDrop;
                     int targetI = dropIdx;
                     Native.GetCursorPos(out POINT scrPt);
-                    ResetMemberDrag(card, e.Pointer);
+                    ResetMemberDrag(card, e.Pointer, keepExternalUntilHandled: wasDrag && outWin, keepHiddenIfCollapsed: outWin);
 
                     if (!wasDrag)
                     {
-                        SafeClose();
+                        Close();
                         Native.OpenFileOrFolder(m.Path);
                         return;
                     }
 
                     if (outWin)
                     {
-                        if (wall.MoveOutOfFolder(group.Path, m.Path, scrPt))
+                        externalPreviewActive = false;
+                        // 若拖出后又直接放回原分组卡片上，视为取消移出
+                        bool droppedBackOnGroup = wall.IsScreenPointOnGroupCard(group.Path, scrPt.X, scrPt.Y);
+                        if (droppedBackOnGroup)
+                        {
+                            wall.EndExternalMemberDrag(group.Path, null, commitToDesktop: false, 0, 0);
+                            Close(immediate: true);
+                        }
+                        else if (wall.EndExternalMemberDrag(group.Path, m, commitToDesktop: true, scrPt.X, scrPt.Y))
                         {
                             group.GroupMembers?.Remove(m);
-                            if (group.GroupMembers == null || group.GroupMembers.Count == 0) SafeClose();
-                            else PopulateMembers();
+                            Close(immediate: true);
+                        }
+                        else
+                        {
+                            Close(immediate: true);
                         }
                     }
                     else if (targetI >= 0 && targetI != capIdx && group.GroupMembers != null && targetI < group.GroupMembers.Count)
                     {
                         wall.ReorderFolderMember(group, capIdx, targetI);
+                        setSourceCardVisible = wall.BindGroupSourceVisibility(group.Path);
+                        setSourceCardVisible?.Invoke(false);
                         PopulateMembers();
+                        if (targetI < memberCards.Count)
+                            TileCardFactory.AnimatePopBounce(memberCards[targetI], 0.90f, (float)CardW, (float)CardH);
+                    }
+                    else
+                    {
+                        LayoutMembers(animate: true);
+                    }
+                };
+
+                card.PointerCaptureLost += (s, e) =>
+                {
+                    if (pressDown && dragIdx == capIdx)
+                    {
+                        bool wasCollapsed = collapsedForDesktopDrop;
+                        ResetMemberDrag(card, e.Pointer, keepHiddenIfCollapsed: wasCollapsed);
+                        if (wasCollapsed) Close(immediate: true);
                     }
                 };
 
                 memberCards.Add(card);
-                itemsGrid.Children.Add(card);
+                itemsCanvas.Children.Add(card);
             }
+
+            LayoutMembers(animate: false);
         }
 
-        private int HitMemberSlot(Windows.Foundation.Point gridPos)
+        private int CalcSlotIndexFromCanvasPos(Windows.Foundation.Point pos, int maxSlot)
         {
-            for (int i = 0; i < memberCards.Count; i++)
+            if (maxSlot <= 0) return 0;
+            int c = Math.Clamp((int)Math.Floor(pos.X / StepX), 0, Math.Max(0, gridCols - 1));
+            int r = Math.Max(0, (int)Math.Floor(pos.Y / StepY));
+            return Math.Clamp(r * gridCols + c, 0, maxSlot);
+        }
+
+        /// <summary>统一 120Hz 弹簧网格排版：支持组内拖拽实时退让、拖出自动补位，以及外部卡片拖入实时插空让位。</summary>
+        private void LayoutMembers(bool animate)
+        {
+            int n = memberCards.Count;
+            int totalSlots = n;
+            int highlightSlot = -1;
+
+            if (externalInsertIdx >= 0)
             {
-                if (i == dragIdx) continue;
-                var gt = memberCards[i].TransformToVisual(itemsGrid);
-                var tl = gt.TransformPoint(new Windows.Foundation.Point(0, 0));
-                if (gridPos.X >= tl.X && gridPos.X <= tl.X + memberCards[i].ActualWidth &&
-                    gridPos.Y >= tl.Y && gridPos.Y <= tl.Y + memberCards[i].ActualHeight)
-                    return i;
+                totalSlots = n + 1;
+                highlightSlot = Math.Clamp(externalInsertIdx, 0, n);
             }
-            return -1;
+            else if (draggingMember && dragIdx >= 0 && dragIdx < n)
+            {
+                if (dragOutside)
+                {
+                    totalSlots = Math.Max(1, n - 1);
+                }
+                else
+                {
+                    highlightSlot = Math.Clamp(dropIdx >= 0 ? dropIdx : dragIdx, 0, n - 1);
+                }
+            }
+
+            int rows = Math.Max(1, (int)Math.Ceiling(Math.Max(1, totalSlots) / (double)gridCols));
+            itemsCanvas.Width = gridCols * StepX;
+            itemsCanvas.Height = rows * StepY;
+
+            for (int i = 0; i < n; i++)
+            {
+                Grid card = memberCards[i];
+                int slot = i;
+
+                if (externalInsertIdx >= 0)
+                {
+                    if (i >= highlightSlot) slot = i + 1;
+                }
+                else if (draggingMember && dragIdx >= 0 && dragIdx < n)
+                {
+                    if (i == dragIdx) continue;
+                    if (dragOutside)
+                    {
+                        if (i > dragIdx) slot = i - 1;
+                    }
+                    else
+                    {
+                        if (dragIdx < highlightSlot && i > dragIdx && i <= highlightSlot) slot = i - 1;
+                        else if (dragIdx > highlightSlot && i >= highlightSlot && i < dragIdx) slot = i + 1;
+                    }
+                }
+
+                double tx = (slot % gridCols) * StepX + PadXY;
+                double ty = (slot / gridCols) * StepY + PadXY;
+                if (animate) TileCardFactory.AnimateSlotPosition(card, tx, ty, damping: 0.78f, periodMs: 42);
+                else { Canvas.SetLeft(card, tx); Canvas.SetTop(card, ty); }
+            }
+
+            if (highlightSlot >= 0)
+            {
+                bool firstShow = memberDropSlot.Visibility != Visibility.Visible;
+                memberDropSlot.Visibility = Visibility.Visible;
+                double hx = (highlightSlot % gridCols) * StepX + PadXY;
+                double hy = (highlightSlot / gridCols) * StepY + PadXY;
+                if (firstShow || lastDropSlotIdx < 0)
+                {
+                    Canvas.SetLeft(memberDropSlot, hx);
+                    Canvas.SetTop(memberDropSlot, hy);
+                }
+                else if (highlightSlot != lastDropSlotIdx)
+                {
+                    TileCardFactory.AnimateSlotPosition(memberDropSlot, hx, hy, damping: 0.80f, periodMs: 38);
+                }
+                lastDropSlotIdx = highlightSlot;
+            }
+            else
+            {
+                memberDropSlot.Visibility = Visibility.Collapsed;
+                lastDropSlotIdx = -1;
+            }
         }
 
-        private void ResetMemberDrag(Grid card, Pointer ptr)
+        /// <summary>拖出分组外时：将分组面板 160ms 丝滑缩回原分组卡片并完全隐去（不销毁视觉树以保持 PointerCapture）。</summary>
+        private void CollapsePanelForDesktopDrop()
         {
-            try { card.ReleasePointerCapture(ptr); } catch { }
+            scrim.IsHitTestVisible = false;
+            setSourceCardVisible?.Invoke(true);
+            try
+            {
+                Visual v = ElementCompositionPreview.GetElementVisual(panelRoot);
+                Compositor comp = v.Compositor;
+                ElementCompositionPreview.SetIsTranslationEnabled(panelRoot, true);
+                v.CenterPoint = new Vector3((float)(panelW * 0.5), (float)(panelH * 0.5), 0f);
+
+                var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0f), new Vector2(0.2f, 1f));
+                var dur = TimeSpan.FromMilliseconds(160);
+
+                var scale = comp.CreateVector3KeyFrameAnimation();
+                scale.InsertKeyFrame(1f, new Vector3(animStartSx, animStartSy, 1f), ease);
+                scale.Duration = dur;
+                v.StartAnimation("Scale", scale);
+
+                var trans = comp.CreateVector3KeyFrameAnimation();
+                trans.InsertKeyFrame(1f, new Vector3(animStartDx, animStartDy, 0f), ease);
+                trans.Duration = dur;
+                v.StartAnimation("Translation", trans);
+
+                var op = comp.CreateScalarKeyFrameAnimation();
+                op.InsertKeyFrame(1f, 0f, ease);
+                op.Duration = dur;
+                v.StartAnimation("Opacity", op);
+            }
+            catch { }
+        }
+
+        /// <summary>拖出后又拖回源分组卡片悬停 260ms：丝滑重新绽放展开分组面板，支持随时反悔回到组内排序。</summary>
+        private void ReopenPanelFromDesktopDrop()
+        {
+            if (reenterHighlighted)
+            {
+                reenterHighlighted = false;
+                reenterGroupDwellMs = 0;
+                wall.SetGroupCardReenterHighlight(group?.Path, false);
+            }
+            wall.SetGroupDraggingOutMember(group?.Path, null);
+            collapsedForDesktopDrop = false;
+            dragOutside = false;
+            scrim.IsHitTestVisible = true;
+            setSourceCardVisible?.Invoke(false);
+            PlayOpenAnimation();
+            SetFocusTarget(1.0);
+        }
+
+        private void ResetMemberDrag(Grid card, Pointer ptr, bool keepExternalUntilHandled = false, bool keepHiddenIfCollapsed = false)
+        {
+            if (reenterHighlighted)
+            {
+                reenterHighlighted = false;
+                reenterGroupDwellMs = 0;
+                wall.SetGroupCardReenterHighlight(group?.Path, false);
+            }
             pressDown = false;
             draggingMember = false;
             dragIdx = -1;
             dropIdx = -1;
             dragOutside = false;
+            collapsedForDesktopDrop = false;
+            try { card.ReleasePointerCapture(ptr); } catch { }
+            if (!keepHiddenIfCollapsed)
+            {
+                try { ElementCompositionPreview.GetElementVisual(panelRoot).Opacity = 1.0f; } catch { }
+            }
+            if (!keepExternalUntilHandled && externalPreviewActive)
+            {
+                externalPreviewActive = false;
+                wall.EndExternalMemberDrag(group?.Path, null, commitToDesktop: false, 0, 0);
+            }
             hintText.Text = "拖出弹窗可移回桌面 · 组内拖拽可排序 · 点击标题重命名";
             for (int k = 0; k < memberCards.Count; k++)
             {
@@ -508,94 +1233,47 @@ namespace TileDesk
                 memberCards[k].BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(30, 255, 255, 255));
                 memberCards[k].BorderThickness = new Thickness(1);
             }
+            if (!keepHiddenIfCollapsed) LayoutMembers(animate: true);
         }
 
         private List<AcrylicMenuItem> BuildMemberMenuItems(TileEntry member)
         {
             var items = new List<AcrylicMenuItem>
             {
-                AcrylicMenuItem.Action("打开", "\uE8A7", () => { SafeClose(); Native.OpenFileOrFolder(member.Path); }),
+                AcrylicMenuItem.Action("打开", "\uE8A7", () => { Close(); Native.OpenFileOrFolder(member.Path); }),
                 AcrylicMenuItem.Action("移出分组（放回桌面）", "\uE89E", () =>
                 {
                     if (wall.MoveOutOfFolder(group.Path, member.Path, null))
                     {
                         group.GroupMembers?.Remove(member);
-                        if (group.GroupMembers == null || group.GroupMembers.Count == 0) SafeClose();
+                        if (group.GroupMembers == null || group.GroupMembers.Count == 0) Close();
                         else PopulateMembers();
                     }
                 }),
                 AcrylicMenuItem.Separator(),
-                AcrylicMenuItem.Action("打开文件所在位置", "\uE8DA", () => { SafeClose(); Native.ShowInExplorer(member.Path); }),
-                AcrylicMenuItem.Action("属性", "\uE946", () => Native.ShowProperties(hwnd, member.Path)),
+                AcrylicMenuItem.Action("打开文件所在位置", "\uE8DA", () => { Close(); Native.ShowInExplorer(member.Path); }),
+                AcrylicMenuItem.Action("属性", "\uE946", () => Native.ShowProperties(wallHwnd, member.Path)),
                 AcrylicMenuItem.Separator(),
-                AcrylicMenuItem.Action("设置自定义封面…", "\uE91B", async () => { suppressDeactivateClose = true; await wall.PickCustomCoverAsync(member); suppressDeactivateClose = false; }),
-                AcrylicMenuItem.Action("用 Steam AppID 设置封面…", "\uE91B", async () => { suppressDeactivateClose = true; await wall.SetCoverBySteamIdAsync(member); suppressDeactivateClose = false; })
+                AcrylicMenuItem.Action("设置自定义封面…", "\uE91B", async () => { suppressDismiss = true; await wall.PickCustomCoverAsync(member); suppressDismiss = false; }),
+                AcrylicMenuItem.Action("用 Steam AppID 设置封面…", "\uE91B", async () => { suppressDismiss = true; await wall.SetCoverBySteamIdAsync(member); suppressDismiss = false; })
             };
 
             if (DesktopScanner.FindCustomCover(member) != null)
                 items.Add(AcrylicMenuItem.Action("清除自定义封面", "\uE74D", () => { DesktopScanner.DeleteCustomCovers(member); wall.ReloadDesktopAsync(); }));
 
             items.Add(AcrylicMenuItem.Separator());
-            items.Add(AcrylicMenuItem.Action("重命名…", "\uE8AC", async () => { suppressDeactivateClose = true; await wall.RenameEntryAsync(member); suppressDeactivateClose = false; }));
+            items.Add(AcrylicMenuItem.Action("重命名…", "\uE8AC", async () => { suppressDismiss = true; await wall.RenameEntryAsync(member); suppressDismiss = false; }));
             items.Add(AcrylicMenuItem.Action("删除", "\uE74D", () =>
             {
-                if (Native.SendToRecycleBin(hwnd, member.Path))
+                if (Native.SendToRecycleBin(wallHwnd, member.Path))
                 {
                     group.GroupMembers?.Remove(member);
                     wall.ReloadDesktopAsync();
-                    if (group.GroupMembers == null || group.GroupMembers.Count == 0) SafeClose();
+                    if (group.GroupMembers == null || group.GroupMembers.Count == 0) Close();
                     else PopulateMembers();
                 }
             }));
             return items;
-        }
-
-        private void ConfigureWindow(int anchorX, int anchorY)
-        {
-            double sc = Native.GetWindowScale(hwnd);
-            int n = group.GroupMembers?.Count ?? 0;
-            int cols = n == 0 ? 1 : (n <= 6 ? Math.Max(2, Math.Min(3, n)) : 4);
-            int rows = n == 0 ? 1 : Math.Min(3, (int)Math.Ceiling(n / (double)cols));
-            int dipW = n == 0 ? 310 : cols * 106 + 38;
-            int dipH = n == 0 ? 195 : rows * 150 + 96;
-            int pxW = (int)Math.Round(dipW * sc);
-            int pxH = (int)Math.Round(dipH * sc);
-
-            var wa = Native.PrimaryWorkingArea();
-            int x = Math.Clamp(anchorX - pxW / 2, wa.Left + 12, Math.Max(wa.Left + 12, wa.Right - pxW - 12));
-            int y = Math.Clamp(anchorY - pxH / 2, wa.Top + 12, Math.Max(wa.Top + 12, wa.Bottom - pxH - 12));
-
-            var appWin = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(hwnd));
-            if (appWin.Presenter is OverlappedPresenter p)
-            {
-                p.SetBorderAndTitleBar(false, false);
-                p.IsResizable = false;
-                p.IsMinimizable = false;
-                p.IsMaximizable = false;
-                p.IsAlwaysOnTop = true;
-            }
-            try { appWin.IsShownInSwitchers = false; } catch { }
-
-            // 与 AcrylicMenuWindow 完全同源的无框圆角弹出窗样式，彻底消除 Win11 残留的亮白 1px 怪异边框
-            int style = Native.GetWindowLong(hwnd, Native.GWL_STYLE);
-            Native.SetWindowLong(hwnd, Native.GWL_STYLE, (style & ~(Native.WS_CAPTION | Native.WS_THICKFRAME | Native.WS_BORDER)) | Native.WS_POPUP);
-            int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
-            Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, (ex | Native.WS_EX_TOOLWINDOW) & ~Native.WS_EX_APPWINDOW);
-
-            Native.SetImmersiveDarkMode(hwnd, true);
-            Native.SetCornerPreference(hwnd, Native.DWMWCP_ROUND);
-            Native.SetBorderColorNone(hwnd);
-
-            appWin.MoveAndResize(new RectInt32(x, y, pxW, pxH));
-        }
-
-        public void SafeClose()
-        {
-            if (isClosing) return;
-            isClosing = true;
-            dismissTimer?.Stop();
-            backdrop?.Dispose();
-            try { Close(); } catch { }
         }
     }
 }

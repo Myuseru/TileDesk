@@ -23,6 +23,10 @@ namespace TileDesk
 
         // 参数：(rawPng, blurPng, screenW, screenH)
         public event Action<byte[], byte[], int, int> BlurReady;
+        /// <summary>轻柔聚焦虚化通道（分组打开且鼠标在组内时使用，轻微亚克力虚化不发雾）。</summary>
+        public byte[] FocusBlurPng { get; private set; }
+        /// <summary>Win11 系统风格亚克力磨砂通道（专供分组面板底板，不受低卡片模糊设置影响）。</summary>
+        public byte[] GroupAcrylicPng { get; private set; }
 
         private static Windows.UI.Color autoAccent = Windows.UI.Color.FromArgb(255, 76, 154, 255);
         private static bool autoAccentComputed;
@@ -111,9 +115,13 @@ namespace TileDesk
                     Rectangle scr = Native.PrimaryScreenBounds();
                     int sw = Math.Max(320, scr.Width);
                     int sh = Math.Max(200, scr.Height);
-                    BuildWallpaperTextures(sw, sh, blurRadius, sat, out byte[] rawPng, out byte[] blurPng);
+                    BuildWallpaperTextures(sw, sh, blurRadius, sat, out byte[] rawPng, out byte[] blurPng, out byte[] focusPng, out byte[] groupPng);
                     if (rawPng != null && blurPng != null)
+                    {
+                        FocusBlurPng = focusPng;
+                        GroupAcrylicPng = groupPng;
                         BlurReady?.Invoke(rawPng, blurPng, sw, sh);
+                    }
                 }
                 catch { }
                 finally
@@ -125,10 +133,12 @@ namespace TileDesk
         }
 
         private static void BuildWallpaperTextures(int screenW, int screenH, int blurPx, float saturation,
-            out byte[] rawPng, out byte[] blurPng)
+            out byte[] rawPng, out byte[] blurPng, out byte[] focusBlurPng, out byte[] groupAcrylicPng)
         {
             rawPng = null;
             blurPng = null;
+            focusBlurPng = null;
+            groupAcrylicPng = null;
             string wp = Native.GetWallpaperPath();
             if (string.IsNullOrEmpty(wp) || !File.Exists(wp)) return;
 
@@ -167,9 +177,9 @@ namespace TileDesk
             float sx = (float)((raw.Width - cw) * 0.5);
             float sy = (float)((raw.Height - ch) * 0.5);
 
-            // 1) 清晰原图通道（上限 1920px 宽，兼顾 4K 锐度与显存占用）
-            int rw = Math.Min(screenW, 1920);
-            int rh = Math.Max(100, (int)Math.Round(rw * (double)screenH / screenW));
+            // 1) 清晰原图通道：1:1 原生屏幕物理分辨率 + 无损 PNG，拖拽全屏敞开时与原生桌面壁纸零模糊对齐
+            int rw = screenW;
+            int rh = screenH;
             using (var rawBmp = new Bitmap(rw, rh, PixelFormat.Format32bppArgb))
             {
                 using (var g = Graphics.FromImage(rawBmp))
@@ -179,7 +189,7 @@ namespace TileDesk
                     g.DrawImage(raw, new Rectangle(0, 0, rw, rh), sx, sy, (float)cw, (float)ch, GraphicsUnit.Pixel);
                 }
                 using var outRaw = new MemoryStream();
-                rawBmp.Save(outRaw, ImageFormat.Jpeg);
+                rawBmp.Save(outRaw, ImageFormat.Png);
                 rawPng = outRaw.ToArray();
             }
 
@@ -209,6 +219,32 @@ namespace TileDesk
                 using var outBlur = new MemoryStream();
                 blurBmp.Save(outBlur, ImageFormat.Jpeg);
                 blurPng = outBlur.ToArray();
+            }
+
+            // 3) 轻微亚克力聚焦虚化通道（1/2 清晰采样 + 轻柔 r=2 模糊 + 微提饱和，通透不发灰）
+            int fw = Math.Max(320, Math.Min(screenW / 2, 1440));
+            int fh = Math.Max(180, (int)Math.Round(fw * (double)screenH / screenW));
+            using (var focusBmp = new Bitmap(fw, fh, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(focusBmp))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    using var ia = new ImageAttributes();
+                    ia.SetWrapMode(WrapMode.TileFlipXY);
+                    ia.SetColorMatrix(SaturationMatrix(1.10f));
+                    g.DrawImage(raw, new Rectangle(0, 0, fw, fh), sx, sy, (float)cw, (float)ch, GraphicsUnit.Pixel, ia);
+                }
+                BoxBlur32(focusBmp, 2, 2);
+                using var outFocus = new MemoryStream();
+                focusBmp.Save(outFocus, ImageFormat.Png);
+                focusBlurPng = outFocus.ToArray();
+
+                // 4) 分组面板专用系统级亚克力磨砂通道（在轻微模糊基础上叠加细腻磨砂，与 Win11 亚克力质感对齐）
+                BoxBlur32(focusBmp, 6, 3);
+                using var outGroup = new MemoryStream();
+                focusBmp.Save(outGroup, ImageFormat.Png);
+                groupAcrylicPng = outGroup.ToArray();
             }
         }
 
