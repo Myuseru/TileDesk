@@ -68,10 +68,19 @@ namespace TileDesk
 
         public double cardOpacity { get; set; } = 1.0;
         public double coverOpacity { get; set; } = 1.0;
-        public double acrylicTintOpacity { get; set; } = 0.72;
+        public string wallBackdropMode { get; set; } = "Acrylic"; // Acrylic（默认：经典绘制壁纸亚克力） | AcrylicPerformance（亚克力性能模式：GPU 实时直透）
+        // 经典亚克力（绘制壁纸）专属视觉参数
+        public double acrylicTintOpacity { get; set; } = 0.14;
+        public double acrylicLuminosity { get; set; } = 0.12; // 兼容旧配置字段
         public double acrylicBrightness { get; set; } = 0.14;
         public double acrylicSaturation { get; set; } = 1.45;
         public int acrylicBlur { get; set; } = 30;
+        // 亚克力性能模式（Win11 原生 DesktopAcrylicController，与设置页同源，独立保存）
+        public string perfAcrylicKind { get; set; } = "Thin"; // Thin（通透轻薄，默认） | Base（经典厚重）
+        public double perfAcrylicTintOpacity { get; set; } = 0.28;
+        public double perfAcrylicLuminosity { get; set; } = 0.62;
+        public double perfAcrylicBrightness { get; set; } = 0.12;
+        public int perfCornerRadius { get; set; } = 8; // Win11 DWM 硬件三档圆角：0 | 4 | 8
         public double shadowOpacity { get; set; } = 0.6;
         public string accentColor { get; set; } = "#4C9AFF";
 
@@ -79,6 +88,12 @@ namespace TileDesk
         public bool hoverSpecular { get; set; } = true;
         public bool entranceStagger { get; set; } = true;
         public bool downloadSteamArt { get; set; } = true;
+        public bool checkUpdatesOnStart { get; set; } = true;
+        public bool autoUpdate { get; set; } = false;
+        public bool enableAiAssistant { get; set; } = false; // 默认关闭，进阶用户可在「设置 → AI 助手」按需启用
+        public string aiTriggerEdge { get; set; } = "Auto"; // Auto (任务栏对向) | Bottom | Top | Left | Right
+        public string aiChibiEdge { get; set; } = "FollowTrigger"; // FollowTrigger | Auto | Bottom | Top | Left | Right
+        public bool aiWindowPinned { get; set; } = false;
         public string windowMode { get; set; } = "Bottom";
         public bool verboseLog { get; set; } = false;
 
@@ -103,8 +118,11 @@ namespace TileDesk
             immersiveTaskbar = d.immersiveTaskbar; topTaskbarGuard = d.topTaskbarGuard; taskbarMaxStyle = d.taskbarMaxStyle; taskbarMaxOpacity = d.taskbarMaxOpacity;
             showLabels = d.showLabels; labelsOnHover = d.labelsOnHover;
             cardOpacity = d.cardOpacity; coverOpacity = d.coverOpacity;
-            acrylicTintOpacity = d.acrylicTintOpacity; acrylicBrightness = d.acrylicBrightness;
+            wallBackdropMode = d.wallBackdropMode;
+            acrylicTintOpacity = d.acrylicTintOpacity; acrylicLuminosity = d.acrylicLuminosity; acrylicBrightness = d.acrylicBrightness;
             acrylicSaturation = d.acrylicSaturation; acrylicBlur = d.acrylicBlur;
+            perfAcrylicKind = d.perfAcrylicKind; perfAcrylicTintOpacity = d.perfAcrylicTintOpacity;
+            perfAcrylicLuminosity = d.perfAcrylicLuminosity; perfAcrylicBrightness = d.perfAcrylicBrightness; perfCornerRadius = d.perfCornerRadius;
             shadowOpacity = d.shadowOpacity; accentColor = d.accentColor;
             fluentMotion = d.fluentMotion;
         }

@@ -13,9 +13,9 @@ using Microsoft.UI.Xaml.Media;
 namespace TileDesk
 {
     /// <summary>
-    /// 内嵌于 TileWallWindow 顶层的纯 GPU 合成毛玻璃分组浮层：
+    /// 内嵌于 TileWallWindow 顶层的纯真透明 GPU 合成玻璃分组浮层（背景 0 绘制）：
     ///   · 彻底消除独立 Win32 DesktopAcrylic 窗口开关时的满尺寸黑框闪烁；
-    ///   · 背景共享主墙 1:1 物理对齐的磨砂壁纸纹理 + 半透明深色玻璃层，整块面板（背景+边框+图标）作为单一 Visual
+    ///   · 纯半透明深色玻璃面板直接透出底层真实静态/动态壁纸，整块面板作为单一 Visual
     ///     从源分组卡片 120Hz 弹簧绽放展开、收缩合拢回源卡片；
     ///   · 完整保留组内 120Hz 弹簧让位排序、拖出弹窗显示虚拟卡片与桌面落点框、悬停自动开组选位、右键菜单与重命名。
     /// </summary>
@@ -29,12 +29,17 @@ namespace TileDesk
         private readonly Grid scrimBlurHost;
         private readonly Image focusBlurImg;
         private readonly TranslateTransform focusBlurShift;
+        private readonly Border scrimDimHost;
         private readonly Canvas panelCanvas;
         private readonly Grid panelRoot;
         private readonly Canvas blurClipCanvas;
         private readonly Image blurBgImg;
         private readonly TranslateTransform blurBgShift;
+        private readonly Border crispBorder;
+        private readonly Border glassTint;
         private readonly Border accentGlowBorder;
+        private bool performanceMode;
+        private double perfCornerDip = 8.0;
         private readonly TextBlock titleText;
         private readonly TextBlock countBadge;
         private readonly TextBlock hintText;
@@ -68,6 +73,7 @@ namespace TileDesk
         private Stopwatch focusWatch;
         private double lastFocusTickMs;
         public Action<double> OnFocusAlphaChanged;
+        public Action OnMaskDirty;
 
         // 外部拖入（Spring-Loaded）选位状态
         private int externalInsertIdx = -1;
@@ -91,6 +97,17 @@ namespace TileDesk
         public bool IsSpringLoadedMode => isOpen && !isClosing && springLoadedMode;
         public string GroupPath => group?.Path;
 
+        public bool TryGetMaskRect(out double x, out double y, out double w, out double h, out double rad, out double opacity)
+        {
+            if (isOpen && !isClosing && !collapsedForDesktopDrop && panelW > 2 && panelH > 2)
+            {
+                x = panelLeft; y = panelTop; w = panelW; h = panelH; rad = perfCornerDip; opacity = 1.0;
+                return true;
+            }
+            x = y = w = h = rad = opacity = 0;
+            return false;
+        }
+
         public GroupPopupOverlay(TileWallWindow wall, IntPtr wallHwnd)
         {
             this.wall = wall;
@@ -109,7 +126,7 @@ namespace TileDesk
                 }
             };
 
-            // 全屏柔和散景 + 微暗幕（仅在鼠标位于分组面板内时 120Hz VSync 渐入，移出分组即渐出清晰）
+            // 经典亚克力：全屏柔和散景 + 微暗幕（仅鼠标位于分组面板内时 120Hz VSync 渐入，移出分组即渐出清晰）
             focusBlurShift = new TranslateTransform();
             focusBlurImg = new Image
             {
@@ -134,7 +151,16 @@ namespace TileDesk
             scrimBlurHost.Children.Add(focusBlurCanvas);
             scrimBlurHost.Children.Add(focusDimLayer);
 
-            // 1:1 屏幕对齐磨砂壁纸背景层（随整块面板一起缩放/位移/淡入淡出，零黑框）
+            // 亚克力性能模式：零绘制纯半透明压光幕
+            scrimDimHost = new Border
+            {
+                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(105, 8, 10, 18)),
+                Opacity = 0,
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed
+            };
+
+            // 经典亚克力分组面板底图（1:1 物理对齐磨砂壁纸）
             blurBgShift = new TranslateTransform();
             blurBgImg = new Image
             {
@@ -147,9 +173,9 @@ namespace TileDesk
             blurClipCanvas = new Canvas { IsHitTestVisible = false };
             blurClipCanvas.Children.Add(blurBgImg);
 
-            var glassTint = new Border
+            glassTint = new Border
             {
-                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(168, 24, 27, 34)),
+                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(136, 20, 23, 30)),
                 IsHitTestVisible = false
             };
 
@@ -272,9 +298,9 @@ namespace TileDesk
             contentGrid.Children.Add(hintText);
 
             // 边框单独叠在最顶层且 panelRoot 自身 BorderThickness=0，彻底避免内缩 1px 导致毛玻璃底板与边线错位
-            var crispBorder = new Border
+            crispBorder = new Border
             {
-                CornerRadius = new CornerRadius(14),
+                CornerRadius = new CornerRadius(8),
                 BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(46, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
                 IsHitTestVisible = false
@@ -301,6 +327,7 @@ namespace TileDesk
                 RequestedTheme = ElementTheme.Dark
             };
             rootOverlay.Children.Add(scrimBlurHost);
+            rootOverlay.Children.Add(scrimDimHost);
             rootOverlay.Children.Add(scrim);
             rootOverlay.Children.Add(panelCanvas);
 
@@ -340,6 +367,7 @@ namespace TileDesk
                 {
                     focusCur = 0.0;
                     scrimBlurHost.Opacity = 0.0;
+                    scrimDimHost.Opacity = 0.0;
                     OnFocusAlphaChanged?.Invoke(0.0);
                 }
             }
@@ -367,7 +395,16 @@ namespace TileDesk
             }
 
             double eased = focusCur * focusCur * (3.0 - 2.0 * focusCur);
-            scrimBlurHost.Opacity = eased * 0.78;
+            if (performanceMode)
+            {
+                scrimBlurHost.Opacity = 0.0;
+                scrimDimHost.Opacity = eased * 0.85;
+            }
+            else
+            {
+                scrimDimHost.Opacity = 0.0;
+                scrimBlurHost.Opacity = eased * 0.78;
+            }
             OnFocusAlphaChanged?.Invoke(eased);
         }
 
@@ -430,6 +467,22 @@ namespace TileDesk
 
         public void SyncBlurTexture(ImageSource blurSource, ImageSource focusBlurSource, double wallDipW, double wallDipH, double winLeftDip, double winTopDip)
         {
+            if (performanceMode)
+            {
+                blurBgImg.Source = null;
+                focusBlurImg.Source = null;
+                blurClipCanvas.Visibility = Visibility.Collapsed;
+                glassTint.Visibility = Visibility.Collapsed;
+                scrimBlurHost.Visibility = Visibility.Collapsed;
+                scrimDimHost.Visibility = Visibility.Visible;
+                return;
+            }
+
+            blurClipCanvas.Visibility = Visibility.Visible;
+            glassTint.Visibility = Visibility.Visible;
+            scrimBlurHost.Visibility = Visibility.Visible;
+            scrimDimHost.Visibility = Visibility.Collapsed;
+
             if (blurSource != null)
             {
                 blurBgImg.Width = wallDipW;
@@ -457,10 +510,17 @@ namespace TileDesk
             double viewW, double viewH,
             ImageSource blurSource, ImageSource focusBlurSource, double wallDipW, double wallDipH, double winLeftDip, double winTopDip,
             Windows.UI.Color accent,
+            bool isPerformanceMode = false,
+            double performanceCornerDip = 8.0,
             bool springLoaded = false,
             Action<bool> onSourceCardVisible = null)
         {
             if (groupEntry == null) return;
+            performanceMode = isPerformanceMode;
+            perfCornerDip = DwmBackdropTilePool.NormalizePerfCornerDip(performanceCornerDip);
+            double pr = performanceMode ? perfCornerDip : 14.0;
+            panelRoot.CornerRadius = new CornerRadius(pr);
+            crispBorder.CornerRadius = new CornerRadius(pr);
 
             // 若上次正在收起，先立刻复位
             CancelPendingCloseTimers();
@@ -537,6 +597,7 @@ namespace TileDesk
 
             setSourceCardVisible?.Invoke(false);
             PlayOpenAnimation();
+            OnMaskDirty?.Invoke();
 
             // 打开瞬间若鼠标已在面板内，立刻渐入柔和景深虚化；否则保持清晰直至鼠标移入
             bool cursorInside = Native.GetCursorPos(out POINT openPt) && IsScreenPointInPanel(openPt.X, openPt.Y, marginDip: 0);
@@ -614,6 +675,7 @@ namespace TileDesk
             isOpen = false;
             isClosing = true;
             springLoadedMode = false;
+            OnMaskDirty?.Invoke();
             dismissTimer.Stop();
             scrim.IsHitTestVisible = false;
             panelRoot.IsHitTestVisible = false;
@@ -701,6 +763,7 @@ namespace TileDesk
 
             setSourceCardVisible?.Invoke(true);
             setSourceCardVisible = null;
+            OnMaskDirty?.Invoke();
             wall.OnGroupOverlayClosed();
         }
 
@@ -941,6 +1004,7 @@ namespace TileDesk
                             SetFocusTarget(0.0);
                             wall.SetGroupDraggingOutMember(group.Path, m);
                             CollapsePanelForDesktopDrop();
+                            OnMaskDirty?.Invoke();
                             wall.UpdateExternalMemberDrag(scrPt.X, scrPt.Y, showDesktopDropTarget: true);
                         }
                         else
@@ -1199,6 +1263,7 @@ namespace TileDesk
             scrim.IsHitTestVisible = true;
             setSourceCardVisible?.Invoke(false);
             PlayOpenAnimation();
+            OnMaskDirty?.Invoke();
             SetFocusTarget(1.0);
         }
 

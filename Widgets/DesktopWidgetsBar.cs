@@ -97,6 +97,7 @@ namespace TileDesk
         private Bitmap npCoverBmp;
         private string lastCoverKey = "";
         private string lastNpSig = "";
+        private int npPushQueued;
         private RectangleF prevRect, playRect, nextRect;
         private int hoverBtn = -1; // 0=prev, 1=play, 2=next
 
@@ -118,6 +119,7 @@ namespace TileDesk
             npHost.OnMouseLeave = OnNpMouseLeave;
             npHost.OnClick = OnNpClick;
 
+            npMon.Changed += OnNowPlayingChanged;
             npMon.Start();
             ApplyAudioSettings();
 
@@ -313,6 +315,16 @@ namespace TileDesk
         // ================================================================
         //  1) 时钟天气 + 迷你播放器低频刷新（500ms）
         // ================================================================
+
+        private void OnNowPlayingChanged(NowPlayingState _)
+        {
+            if (System.Threading.Interlocked.Exchange(ref npPushQueued, 1) != 0) return;
+            uiQueue.TryEnqueue(() =>
+            {
+                System.Threading.Interlocked.Exchange(ref npPushQueued, 0);
+                RenderNowPlayingIfNeeded();
+            });
+        }
 
         private void TickUi()
         {
@@ -1153,12 +1165,125 @@ namespace TileDesk
         {
             if (string.IsNullOrEmpty(text)) return;
             float off = Math.Max(1f, font.Size * 0.04f);
-            using var sf = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter };
             using var sh = new SolidBrush(Color.FromArgb((int)(color.A * 0.50f), 0, 0, 0));
             using var fg = new SolidBrush(color);
-            var shRc = new RectangleF(rc.X, rc.Y + off, rc.Width, rc.Height);
-            g.DrawString(text, font, sh, shRc, sf);
-            g.DrawString(text, font, fg, rc, sf);
+
+            if (!ContainsEmojiOrSymbol(text))
+            {
+                using var sf = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter };
+                var shRc = new RectangleF(rc.X, rc.Y + off, rc.Width, rc.Height);
+                g.DrawString(text, font, sh, shRc, sf);
+                g.DrawString(text, font, fg, rc, sf);
+                return;
+            }
+
+            // 含 Emoji / 符号时按完整字素簇分段切换 Segoe UI Emoji，解决 GDI+ 无法回退导致方框字形的问题
+            using var emojiFont = new Font("Segoe UI Emoji", Math.Max(8f, font.Size * 0.94f), FontStyle.Regular, GraphicsUnit.Pixel);
+            using var sfTypo = new StringFormat(StringFormat.GenericTypographic)
+            {
+                FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces
+            };
+
+            float ellipsisW = g.MeasureString("…", font, 200, sfTypo).Width;
+            var elements = new System.Collections.Generic.List<(string Text, bool IsEmoji, float Width)>();
+            var en = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+            float totalW = 0f;
+            while (en.MoveNext())
+            {
+                string elem = en.GetTextElement();
+                bool isEm = NeedsEmojiFont(elem);
+                // 去除 GDI+ 偶发占位的变体选择符 FE0F/FE0E，避免 Emoji 旁多出空白或豆腐块
+                string drawElem = isEm ? elem.Replace("\uFE0F", "").Replace("\uFE0E", "") : elem;
+                if (string.IsNullOrEmpty(drawElem)) continue;
+                float w = g.MeasureString(drawElem, isEm ? emojiFont : font, 400, sfTypo).Width;
+                if (isEm && w > font.Size * 1.45f) w = font.Size * 1.25f;
+                elements.Add((drawElem, isEm, w));
+                totalW += w;
+            }
+
+            bool needEllipsis = totalW > rc.Width;
+            float maxX = needEllipsis ? Math.Max(rc.X, rc.Right - ellipsisW) : rc.Right;
+
+            var st = g.Save();
+            g.SetClip(rc, CombineMode.Intersect);
+            float curX = rc.X;
+            bool truncated = false;
+            int idx = 0;
+            while (idx < elements.Count)
+            {
+                bool isEm = elements[idx].IsEmoji;
+                if (isEm)
+                {
+                    var item = elements[idx];
+                    if (needEllipsis && curX + item.Width > maxX && curX > rc.X) { truncated = true; break; }
+                    float ey = rc.Y + (font.Size - emojiFont.Size) * 0.35f;
+                    g.DrawString(item.Text, emojiFont, sh, curX, ey + off, sfTypo);
+                    g.DrawString(item.Text, emojiFont, fg, curX, ey, sfTypo);
+                    curX += item.Width;
+                    idx++;
+                }
+                else
+                {
+                    // 合并连续普通文本片段一次绘制，保留自然字距与 Kerning
+                    var sb = new System.Text.StringBuilder();
+                    float runW = 0f;
+                    while (idx < elements.Count && !elements[idx].IsEmoji)
+                    {
+                        if (needEllipsis && curX + runW + elements[idx].Width > maxX && (curX > rc.X || sb.Length > 0))
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        sb.Append(elements[idx].Text);
+                        runW += elements[idx].Width;
+                        idx++;
+                    }
+                    if (sb.Length > 0)
+                    {
+                        string run = sb.ToString();
+                        g.DrawString(run, font, sh, curX, rc.Y + off, sfTypo);
+                        g.DrawString(run, font, fg, curX, rc.Y, sfTypo);
+                        curX += g.MeasureString(run, font, 4000, sfTypo).Width;
+                    }
+                    if (truncated) break;
+                }
+            }
+
+            if (truncated)
+            {
+                g.DrawString("…", font, sh, curX, rc.Y + off, sfTypo);
+                g.DrawString("…", font, fg, curX, rc.Y, sfTypo);
+            }
+            g.Restore(st);
+        }
+
+        private static bool ContainsEmojiOrSymbol(string s)
+        {
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (char.IsSurrogate(ch) || ch == '\uFE0F' || ch == '\u200D' ||
+                    (ch >= '\u2300' && ch <= '\u23FF') ||
+                    (ch >= '\u2600' && ch <= '\u27BF') ||
+                    (ch >= '\u2B00' && ch <= '\u2BFF'))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool NeedsEmojiFont(string elem)
+        {
+            if (string.IsNullOrEmpty(elem)) return false;
+            for (int i = 0; i < elem.Length; i++)
+            {
+                char ch = elem[i];
+                if (char.IsSurrogate(ch) || ch == '\uFE0F' || ch == '\u200D' ||
+                    (ch >= '\u2300' && ch <= '\u23FF') ||
+                    (ch >= '\u2600' && ch <= '\u27BF') ||
+                    (ch >= '\u2B00' && ch <= '\u2BFF'))
+                    return true;
+            }
+            return false;
         }
 
         private static void DrawCoverCrop(Graphics g, Bitmap bmp, RectangleF dest)
@@ -1278,6 +1403,7 @@ namespace TileDesk
             npCloudBmp = null;
             npCoverBmp?.Dispose();
             npCoverBmp = null;
+            npMon.Changed -= OnNowPlayingChanged;
             npMon.Dispose();
             AudioSpectrum.Stop();
             specHost.Dispose();

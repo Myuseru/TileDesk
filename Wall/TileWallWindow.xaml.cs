@@ -37,7 +37,8 @@ namespace TileDesk
         private bool placingZOrder;
         private bool wallHidden;
         private bool idleHidden;
-        private bool regionClearedForHide;
+        private bool isClickThrough;
+        private DispatcherTimer hitTestTimer;
         private DispatcherTimer fadeTimer;
         private double wallFadeCur = 1.0;
         private double wallFadeTarget = 1.0;
@@ -60,17 +61,23 @@ namespace TileDesk
         private DesktopWidgetsBar widgetsBar;
         private CornerButtonsOverlay cornerButtons;
         private ImmersiveTaskbarService taskbarService;
+        private AiEdgeTriggerOverlay aiEdgeTrigger;
+        private AiChibiNotifierOverlay aiChibiNotifier;
+        private AiChatWindow aiChatWindow;
+        private DwmBackdropTilePool backdropPool;
+        private long maskAnimUntilMs;
+        private bool maskAnimSubscribed;
+        private readonly List<BackdropTileRect> maskRectBuf = new List<BackdropTileRect>(64);
         private DispatcherTimer logicTimer;
         private readonly WallpaperBlurService wallpaperService = new WallpaperBlurService();
-        private ImageSource wallpaperRawSource;
         private ImageSource wallpaperBlurSource;
         private ImageSource wallpaperFocusBlurSource;
         private ImageSource wallpaperGroupAcrylicSource;
         private byte[] wallpaperFocusBlurPng;
+        private double wallDipW = 1920, wallDipH = 1080;
         private LayeredOverlayHost taskbarFocusOverlay;
         private bool taskbarFocusSurfaceReady;
         private double groupFocusAlpha;
-        private double wallDipW = 1920, wallDipH = 1080;
         private bool sysEventsHooked;
 
         // 拖拽与合并状态机
@@ -97,8 +104,6 @@ namespace TileDesk
         private long dropDwellMs;
         private Border dropSlotIndicator;
         private int lastIndicatorCol = -1, lastIndicatorRow = -1;
-        private long fullRegionUntilMs;
-        private bool regionIsFullOpen;
 
         private sealed class CardSlot
         {
@@ -110,14 +115,13 @@ namespace TileDesk
             public Canvas BlurHost;
             public Image BlurBgImg;
             public TranslateTransform BlurBgShift;
+            public Border GlassPlate;
             public int Col, Row;
         }
 
         private readonly Grid RootGrid;
         private readonly Canvas TileCanvas;
         private readonly ScrollViewer WallScroller;
-        private readonly Image WallRawBgImg;
-        private readonly TranslateTransform WallRawBgShift;
 
         public TileWallWindow(Config config, bool isWindowed)
         {
@@ -125,22 +129,21 @@ namespace TileDesk
             windowed = isWindowed;
             Title = "TileDesk v5";
 
-            // 纯代码构建主墙 5 个根控件（与 SettingsWindow/GroupPopupWindow 统一，彻底免除单文件 EXE 的 XBF 解析依赖）
-            WallRawBgShift = new TranslateTransform();
-            WallRawBgImg = new Image
+            // 纯代码构建主墙根控件：全透明 GPU 图层直接覆盖真实静态/动态壁纸，彻底告别 WallRawBgImg 假壁纸与 SetWindowRgn 裁切！
+            TileCanvas = new Canvas
             {
-                Stretch = Stretch.Fill,
-                IsHitTestVisible = false,
-                RenderTransform = WallRawBgShift
+                Background = new SolidColorBrush(Colors.Transparent),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top
             };
-            var rawBgCanvas = new Canvas { IsHitTestVisible = false };
-            rawBgCanvas.Children.Add(WallRawBgImg);
-
-            TileCanvas = new Canvas { Background = new SolidColorBrush(Colors.Transparent) };
             WallScroller = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                HorizontalScrollMode = ScrollMode.Disabled,
+                ZoomMode = ZoomMode.Disabled,
+                MinZoomFactor = 1.0f,
+                MaxZoomFactor = 1.0f,
                 Content = TileCanvas
             };
 
@@ -149,19 +152,16 @@ namespace TileDesk
                 Background = new SolidColorBrush(Colors.Transparent),
                 RequestedTheme = ElementTheme.Dark
             };
-            RootGrid.Children.Add(rawBgCanvas);
             RootGrid.Children.Add(WallScroller);
             Content = RootGrid;
-
-            // 关键：主墙不挂 SystemBackdrop（避免与 SetWindowRgn 冲突），由 SetWindowRgn 精确裁出卡片与组件，空白区 100% 真透明穿透！
-            SystemBackdrop = null;
 
             hwnd = WindowNative.GetWindowHandle(this);
             accentColor = WallpaperBlurService.ResolveAccent(cfg.accentColor);
 
             groupOverlay = new GroupPopupOverlay(this, hwnd)
             {
-                OnFocusAlphaChanged = OnGroupFocusAlphaChanged
+                OnFocusAlphaChanged = OnGroupFocusAlphaChanged,
+                OnMaskDirty = SyncWallBackdropMask
             };
             RootGrid.Children.Add(groupOverlay.Root);
             if (!windowed) taskbarFocusOverlay = new LayeredOverlayHost(clickThrough: true, topMost: true);
@@ -178,7 +178,23 @@ namespace TileDesk
             };
             widgetsBar.OnCornerRevealChanged = r => cornerButtons?.SetReveal(r);
 
+            if (!windowed)
+            {
+                aiEdgeTrigger = new AiEdgeTriggerOverlay(cfg, accentColor)
+                {
+                    OnPullOpenRequested = edge => DispatcherQueue.TryEnqueue(() => OpenAiChat(edge, openProfilesManager: false)),
+                    IsChatVisibleFunc = () => aiChatWindow != null && aiChatWindow.IsShown
+                };
+                aiChibiNotifier = new AiChibiNotifierOverlay(
+                    cfg,
+                    accentColor,
+                    ResolveAiChibiEdge,
+                    sessionId => DispatcherQueue.TryEnqueue(() => OpenAiChatForSession(sessionId)));
+            }
+
             ConfigureDesktopWallWindow();
+            AcrylicBackdropHandle.EnableTransparentWindow(this, hwnd);
+            backdropPool = new DwmBackdropTilePool(cfg);
             SyncWidgetsBounds();
 
             trayIcon = new TrayIconHost(hwnd, $"TileDesk v{AppVersion.Text} — Win11 原生 GPU 磁贴墙");
@@ -186,42 +202,43 @@ namespace TileDesk
             HookSystemEvents();
 
             WallScroller.ViewChanged += (s, e) => { SyncAllBlurOffsets(); ApplyWindowRegion(); };
-            RootGrid.PointerWheelChanged += OnRootPointerWheelChanged;
+            // 挂在子元素 TileCanvas 上提前截断冒泡，确保 Ctrl+滚轮在到达 ScrollViewer 前就被消费，绝不附带误滚动
+            TileCanvas.PointerWheelChanged += OnRootPointerWheelChanged;
             RootGrid.SizeChanged += (s, e) => { LayoutCards(animate: false); };
 
-            wallpaperService.BlurReady += (rawPng, blurPng, sw, sh) =>
+            wallpaperService.BlurReady += (blurPng, focusPng, groupPng, sw, sh) =>
             {
                 DispatcherQueue.TryEnqueue(async () =>
                 {
-                    var rawImg = await DesktopScanner.PngToImageSourceAsync(rawPng);
+                    if (DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode)) return;
                     var blurImg = await DesktopScanner.PngToImageSourceAsync(blurPng);
-                    byte[] focusPng = wallpaperService.FocusBlurPng;
-                    byte[] groupPng = wallpaperService.GroupAcrylicPng;
                     var focusImg = focusPng != null ? await DesktopScanner.PngToImageSourceAsync(focusPng) : blurImg;
                     var groupImg = groupPng != null ? await DesktopScanner.PngToImageSourceAsync(groupPng) : blurImg;
-                    if (rawImg == null || blurImg == null) return;
+                    if (blurImg == null) return;
                     double sc = Native.GetWindowScale(hwnd);
                     wallDipW = sw / sc;
                     wallDipH = sh / sc;
-                    wallpaperRawSource = rawImg;
                     wallpaperBlurSource = blurImg;
                     wallpaperFocusBlurSource = focusImg;
                     wallpaperGroupAcrylicSource = groupImg;
                     wallpaperFocusBlurPng = focusPng;
                     taskbarFocusSurfaceReady = false;
                     ApplyWallpaperTextureToCards();
-
-                    // 若强调色为「自动」，切换壁纸后实时同步新的壁纸主题色至卡片边框、频谱、播放器与右下按钮
-                    if (WallpaperBlurService.IsAutoAccent(cfg.accentColor))
+                });
+            };
+            wallpaperService.AccentReady += next =>
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (WallpaperBlurService.IsAutoAccent(cfg.accentColor) && next != accentColor)
                     {
-                        var next = WallpaperBlurService.GetAutoAccent();
-                        if (next != accentColor)
-                        {
-                            accentColor = next;
-                            cornerButtons?.SetAccent(accentColor);
-                            widgetsBar?.ApplyConfig();
-                            RebuildCardVisuals();
-                        }
+                        accentColor = next;
+                        cornerButtons?.SetAccent(accentColor);
+                        widgetsBar?.ApplyConfig();
+                        aiEdgeTrigger?.SetAccent(accentColor);
+                        aiChibiNotifier?.SetAccent(accentColor);
+                        aiChatWindow?.SetAccent(accentColor);
+                        RebuildCardVisuals();
                     }
                 });
             };
@@ -232,6 +249,13 @@ namespace TileDesk
             logicTimer.Tick += OnLogicTick;
             logicTimer.Start();
 
+            if (!windowed)
+            {
+                hitTestTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+                hitTestTimer.Tick += (s, e) => UpdateClickThrough();
+                hitTestTimer.Start();
+            }
+
             fadeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
             fadeTimer.Tick += OnWallFadeTick;
 
@@ -240,6 +264,9 @@ namespace TileDesk
 
             Closed += (s, e) =>
             {
+                StopMaskAnimLoop();
+                backdropPool?.Dispose();
+                hitTestTimer?.Stop();
                 dragDwellTimer?.Stop();
                 fadeTimer?.Stop();
                 logicTimer?.Stop();
@@ -249,17 +276,52 @@ namespace TileDesk
                 taskbarService?.Dispose();
                 widgetsBar?.Dispose();
                 cornerButtons?.Dispose();
+                aiEdgeTrigger?.Dispose();
+                aiChibiNotifier?.Dispose();
                 trayIcon?.Dispose();
                 AcrylicMenuWindow.CloseActive();
                 try { groupOverlay?.Close(immediate: true); } catch { }
                 try { taskbarFocusOverlay?.Dispose(); } catch { }
+                try { aiChatWindow?.ForceClose(); } catch { }
                 try { settingsWin?.Close(); } catch { }
                 try { dragPreview?.Close(); } catch { }
                 if (subclassProc != null) Native.RemoveWindowSubclass(hwnd, subclassProc, new UIntPtr(1));
                 Config.LogEvent("=== TileDesk v5 正常退出 ===");
             };
 
+            UpdateService.CleanupLeftoverFiles();
             ReloadDesktopAsync();
+            if (!windowed && cfg.checkUpdatesOnStart) _ = CheckUpdatesOnStartupAsync();
+        }
+
+        private async Task CheckUpdatesOnStartupAsync()
+        {
+            try
+            {
+                // 错开启动高峰，6 秒后在后台静默检查 GitHub 更新
+                await Task.Delay(6000);
+                var res = await UpdateService.CheckForUpdateAsync();
+                if (res == null || !res.Success || !res.HasUpdate) return;
+                if (!cfg.autoUpdate || string.IsNullOrEmpty(res.DownloadUrl)) return;
+
+                Config.LogEvent($"自动更新已开启，开始后台下载 v{res.LatestVersion}…");
+                await UpdateService.DownloadAndApplyUpdateAsync(
+                    res,
+                    null,
+                    () => DispatcherQueue.TryEnqueue(ExitForUpdate));
+            }
+            catch { }
+        }
+
+        private void ExitForUpdate()
+        {
+            try { Close(); } catch { }
+            // 兜底确保进程尽快退出释放单实例互斥锁和 EXE 文件锁
+            Task.Run(async () =>
+            {
+                await Task.Delay(1200);
+                Environment.Exit(0);
+            });
         }
 
         private void ConfigureDesktopWallWindow()
@@ -280,7 +342,8 @@ namespace TileDesk
                 Native.SetWindowLong(hwnd, Native.GWL_STYLE, (style & ~(Native.WS_CAPTION | Native.WS_THICKFRAME | Native.WS_BORDER)) | Native.WS_POPUP);
                 int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
                 Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE,
-                    (ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE) & ~Native.WS_EX_APPWINDOW);
+                    (ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_LAYERED) & ~Native.WS_EX_APPWINDOW);
+                Native.SetLayeredWindowAttributes(hwnd, 0, 255, Native.LWA_ALPHA);
                 SyncWindowToWorkingArea();
             }
             else
@@ -337,6 +400,19 @@ namespace TileDesk
                 return IntPtr.Zero;
             }
 
+            if (msg == 0x020A /* WM_MOUSEWHEEL */)
+            {
+                long wp = wParam.ToInt64();
+                int keys = unchecked((int)(wp & 0xFFFF));
+                if ((keys & 0x0008 /* MK_CONTROL */) != 0 || Native.KeyDown(Native.VK_CONTROL))
+                {
+                    int delta = (short)((wp >> 16) & 0xFFFF);
+                    if (delta != 0)
+                        DispatcherQueue.TryEnqueue(() => AdjustCardSizeByWheel(delta));
+                    return IntPtr.Zero; // 在 Win32 层直接截断，防止 ScrollViewer 同步滚动或缩放
+                }
+            }
+
             if (msg == Native.WM_WINDOWPOSCHANGING && !windowed && !placingZOrder)
             {
                 var wp = Marshal.PtrToStructure<Native.WINDOWPOS>(lParam);
@@ -366,72 +442,195 @@ namespace TileDesk
             return Native.DefSubclassProc(h, msg, wParam, lParam);
         }
 
-        /// <summary>临时敞开全屏画布（供拖拽/卡片飞入/换位/弹簧回弹期间 100% 零裁切），到期自动收紧恢复空白区穿透。</summary>
+        /// <summary>主墙已全面升级为真透明 GPU 图层，不再使用 SetWindowRgn 裁切，仅同步点击穿透与原生 DWM 材质宿主池。</summary>
         private void ExtendFullRegion(long durationMs)
         {
-            long until = Environment.TickCount64 + durationMs;
-            if (until > fullRegionUntilMs) fullRegionUntilMs = until;
-            if (!regionIsFullOpen && !windowed && !regionClearedForHide)
+            UpdateClickThrough();
+            if (backdropPool != null && backdropPool.IsNativeBlurEnabled && durationMs > 0)
             {
-                regionIsFullOpen = true;
-                Native.SetWindowRgn(hwnd, IntPtr.Zero, true);
+                maskAnimUntilMs = Math.Max(maskAnimUntilMs, Environment.TickCount64 + durationMs);
+                if (!maskAnimSubscribed)
+                {
+                    maskAnimSubscribed = true;
+                    CompositionTarget.Rendering += OnMaskAnimFrame;
+                }
             }
+            SyncWallBackdropMask();
         }
 
         private void ApplyWindowRegion()
         {
-            if (windowed) return;
+            UpdateClickThrough();
+            SyncWallBackdropMask();
+        }
 
-            if (regionClearedForHide)
+        private void StopMaskAnimLoop(bool finalSnap = false)
+        {
+            bool wasSub = maskAnimSubscribed;
+            if (maskAnimSubscribed)
             {
-                regionIsFullOpen = false;
-                IntPtr empty = Native.CreateRectRgn(0, 0, 0, 0);
-                Native.SetWindowRgn(hwnd, empty, true);
+                maskAnimSubscribed = false;
+                CompositionTarget.Rendering -= OnMaskAnimFrame;
+            }
+            maskAnimUntilMs = 0;
+            // 动画结束时强制以静止态精确网格坐标重对齐一次，杜绝弹簧尾帧残留偏移！
+            if (finalSnap && wasSub) SyncWallBackdropMask();
+        }
+
+        private void OnMaskAnimFrame(object sender, object e)
+        {
+            if (Environment.TickCount64 >= maskAnimUntilMs)
+            {
+                StopMaskAnimLoop(finalSnap: true);
+                return;
+            }
+            SyncWallBackdropMask();
+        }
+
+        private void SyncWallBackdropMask()
+        {
+            if (backdropPool == null) return;
+            if (!backdropPool.IsNativeBlurEnabled || wallHidden || idleHidden || wallFadeCur < 0.35)
+            {
+                backdropPool.HideAll();
                 return;
             }
 
-            // 拖拽中或位移动效（换位/选择框滑格/松手弹簧回弹）或分组浮层展开期间：全屏敞开零裁切！
-            // 底层 1:1 对齐的 WallRawBgImg 高清无损壁纸让空白处肉眼完全透明隐形，任何过冲弹跳都不再被切边！
-            if (dragging || externalDragging || (groupOverlay?.IsActive ?? false) || Environment.TickCount64 < fullRegionUntilMs)
-            {
-                if (!regionIsFullOpen)
-                {
-                    regionIsFullOpen = true;
-                    Native.SetWindowRgn(hwnd, IntPtr.Zero, true);
-                }
-                return;
-            }
-            regionIsFullOpen = false;
-
+            if (!Native.GetWindowRect(hwnd, out RECT winRc)) return;
             double sc = Native.GetWindowScale(hwnd);
-            double scrollOff = WallScroller.VerticalOffset;
             double viewH = RootGrid.ActualHeight > 50 ? RootGrid.ActualHeight : (Native.PrimaryWorkingArea().Height / sc);
-            IntPtr combined = Native.CreateRectRgn(0, 0, 0, 0);
 
-            // 所有可见卡片精确圆角矩形（四周留 5dip 呼吸边距供悬停放大 1.035x + 上浮 -2dip）
-            int padHoverPx = (int)Math.Ceiling(5.0 * sc);
-            int rrHover = Math.Max(2, (int)Math.Round((rad + 4.0) * 2.0 * sc));
+            maskRectBuf.Clear();
+            double scrollOff = WallScroller.VerticalOffset;
+            bool useLivePos = maskAnimSubscribed;
+
+            int radDip = (int)Math.Round(DwmBackdropTilePool.EffectiveCornerDip(cfg));
+
+            double gx = 0, gy = 0, gw = 0, gh = 0, grad = 0;
+            bool hasPopupMask = groupOverlay != null &&
+                groupOverlay.TryGetMaskRect(out gx, out gy, out gw, out gh, out grad, out _);
+            string activeGroupPath = hasPopupMask ? groupOverlay.GroupPath : null;
+
+            for (int i = 0; i < cards.Count; i++)
+            {
+                if (dragging && i == dragIdx) continue;
+                CardSlot s = cards[i];
+                if (s.CoverImg != null) continue;
+                if (s.Container.Opacity < 0.05) continue;
+                if (!string.IsNullOrEmpty(activeGroupPath) && s.Entry.IsGroup &&
+                    string.Equals(s.Entry.Path, activeGroupPath, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                bool isHovered = ReferenceEquals(s, hoveredSlot);
+                double dipX, dipY, dipW = cardW, dipH = cardH;
+                if (useLivePos || isHovered)
+                {
+                    try
+                    {
+                        var xform = s.Container.TransformToVisual(RootGrid);
+                        var p0 = xform.TransformPoint(new Windows.Foundation.Point(0, 0));
+                        var p1 = xform.TransformPoint(new Windows.Foundation.Point(cardW, cardH));
+                        dipX = p0.X;
+                        dipY = p0.Y;
+                        dipW = Math.Max(16, p1.X - p0.X);
+                        dipH = Math.Max(16, p1.Y - p0.Y);
+                    }
+                    catch
+                    {
+                        int c = (dragging && !cfg.autoArrange && i == freeSwapIdx) ? dragFromCol : s.Col;
+                        int r = (dragging && !cfg.autoArrange && i == freeSwapIdx) ? dragFromRow : s.Row;
+                        dipX = pad + c * (cardW + gap);
+                        dipY = pad + r * (cardH + gap) - scrollOff;
+                    }
+                }
+                else
+                {
+                    int c = (dragging && !cfg.autoArrange && i == freeSwapIdx) ? dragFromCol : s.Col;
+                    int r = (dragging && !cfg.autoArrange && i == freeSwapIdx) ? dragFromRow : s.Row;
+                    dipX = pad + c * (cardW + gap);
+                    dipY = pad + r * (cardH + gap) - scrollOff;
+                }
+
+                if (dipY + dipH < 2 || dipY > viewH - 2) continue;
+                int pxW = Math.Max(8, (int)Math.Round(dipW * sc));
+                int pxH = Math.Max(8, (int)Math.Round(dipH * sc));
+                maskRectBuf.Add(new BackdropTileRect(
+                    winRc.Left + (int)Math.Round(dipX * sc),
+                    winRc.Top + (int)Math.Round(dipY * sc),
+                    pxW, pxH, radDip));
+            }
+
+            if (hasPopupMask)
+            {
+                maskRectBuf.Add(new BackdropTileRect(
+                    winRc.Left + (int)Math.Round(gx * sc),
+                    winRc.Top + (int)Math.Round(gy * sc),
+                    Math.Max(16, (int)Math.Round(gw * sc)),
+                    Math.Max(16, (int)Math.Round(gh * sc)),
+                    (int)Math.Round(grad)));
+            }
+
+            backdropPool.SyncRects(hwnd, maskRectBuf);
+        }
+
+        /// <summary>
+        /// 16ms 极轻量动态跨进程穿透（完全取代 SetWindowRgn）：
+        ///   · 鼠标在卡片、拖拽或分组浮层上 → 去掉 WS_EX_TRANSPARENT 正常响应所有交互；
+        ///   · 鼠标移入空白壁纸区或磁贴墙隐藏时 → 加上 WS_EX_TRANSPARENT，点击/右键/框选 100% 穿透给原生桌面，视觉一像素都不裁切！
+        /// </summary>
+        private void UpdateClickThrough()
+        {
+            if (windowed) return;
+            bool wantInteractive;
+            if (dragging || externalDragging || pressDown || (groupOverlay?.IsActive ?? false))
+            {
+                wantInteractive = true;
+            }
+            else if (wallHidden || idleHidden || wallFadeCur <= 0.05)
+            {
+                wantInteractive = false;
+            }
+            else if (Native.GetCursorPos(out POINT scr))
+            {
+                POINT cl = scr;
+                Native.ScreenToClient(hwnd, ref cl);
+                double sc = Native.GetWindowScale(hwnd);
+                double dipX = cl.X / sc;
+                double dipY = cl.Y / sc + WallScroller.VerticalOffset;
+                wantInteractive = IsPointOverAnyCard(dipX, dipY, marginDip: 6.0);
+            }
+            else
+            {
+                wantInteractive = false;
+            }
+
+            bool wantThrough = !wantInteractive;
+            if (wantThrough == isClickThrough) return;
+            isClickThrough = wantThrough;
+            int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
+            // 关键：Win32 跨进程鼠标穿透必须同时具备 WS_EX_LAYERED | WS_EX_TRANSPARENT，
+            // 单独 WS_EX_TRANSPARENT 仅跳过同线程窗口，无法把右键/框选穿透给 explorer.exe 原生桌面！
+            int nextEx = wantThrough
+                ? (ex | Native.WS_EX_LAYERED | Native.WS_EX_TRANSPARENT)
+                : ((ex | Native.WS_EX_LAYERED) & ~Native.WS_EX_TRANSPARENT);
+            Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, nextEx);
+        }
+
+        private bool IsPointOverAnyCard(double dipX, double dipY, double marginDip)
+        {
+            double scrollOff = WallScroller.VerticalOffset;
+            double viewH = RootGrid.ActualHeight > 50 ? RootGrid.ActualHeight : (Native.PrimaryWorkingArea().Height / Native.GetWindowScale(hwnd));
             for (int i = 0; i < cards.Count; i++)
             {
                 CardSlot s = cards[i];
                 double x = pad + s.Col * (cardW + gap);
-                double y = pad + s.Row * (cardH + gap) - scrollOff;
-                if (y + cardH < 0 || y > viewH) continue;
-
-                int x1 = Math.Max(0, (int)Math.Floor(x * sc) - padHoverPx);
-                int y1 = Math.Max(0, (int)Math.Floor(y * sc) - padHoverPx);
-                int x2 = (int)Math.Ceiling((x + cardW) * sc) + padHoverPx;
-                int y2 = (int)Math.Ceiling((y + cardH) * sc) + padHoverPx;
-                IntPtr cr = Native.CreateRoundRectRgn(x1, y1, x2 + 1, y2 + 1, rrHover, rrHover);
-                if (cr != IntPtr.Zero)
-                {
-                    Native.CombineRgn(combined, combined, cr, Native.RGN_OR);
-                    Native.DeleteObject(cr);
-                }
+                double y = pad + s.Row * (cardH + gap);
+                if (y + cardH - scrollOff < 0 || y - scrollOff > viewH) continue;
+                if (dipX >= x - marginDip && dipX <= x + cardW + marginDip &&
+                    dipY >= y - marginDip && dipY <= y + cardH + marginDip)
+                    return true;
             }
-
-            // SetWindowRgn 成功后系统接管 combined 句柄所有权，不可再 DeleteObject(combined)
-            Native.SetWindowRgn(hwnd, combined, true);
+            return false;
         }
 
         private int logicCounter;
@@ -446,13 +645,7 @@ namespace TileDesk
                 ReloadDesktopAsync();
             }
 
-            // 1.5) 动画期全屏敞开超时后自动收紧回精确卡片区域，恢复空白区 100% 穿透
-            if (regionIsFullOpen && !dragging && !externalDragging && !(groupOverlay?.IsActive ?? false) && Environment.TickCount64 >= fullRegionUntilMs)
-            {
-                ApplyWindowRegion();
-            }
-
-            // 2) 空闲自动淡出（带 60fps GPU 平滑过渡动效融入原图壁纸，淡完再置空穿透！）
+            // 2) 空闲自动淡出（真透明底板直接淡出至原生桌面，淡完自动穿透）
             if (!windowed && cfg.idleHideSeconds > 0.5 && !dragging && !(groupOverlay?.IsActive ?? false))
             {
                 bool shouldHide = Native.SystemIdleMs() >= cfg.idleHideSeconds * 1000.0;
@@ -469,7 +662,7 @@ namespace TileDesk
                 UpdateWallFadeTarget();
             }
 
-            // 3) 每 ~2.1s 校准桌面 Z 序（主墙 + 三大透明浮层统一锁在壁纸正上方）
+            // 3) 每 ~2.1s 校准桌面 Z 序（主墙 + 透明浮层统一锁在壁纸正上方）
             if (logicCounter % 6 == 0) KeepAboveDesktop();
 
             // 4) 每 ~30s 极轻量巡检快捷方式目标 exe/ico 更新时间，软件原地更新新图标时自动热刷新
@@ -503,12 +696,7 @@ namespace TileDesk
         {
             bool hide = wallHidden || idleHidden;
             wallFadeTarget = hide ? 0.0 : 1.0;
-            if (!hide && regionClearedForHide)
-            {
-                // 唤醒时先恢复裁剪区域（此时 Opacity=0 底下是 1:1 壁纸，完全无闪烁）再平滑淡入
-                regionClearedForHide = false;
-                ApplyWindowRegion();
-            }
+            UpdateClickThrough();
             SyncWidgetsBounds();
             if (!fadeTimer.IsEnabled) fadeTimer.Start();
         }
@@ -528,12 +716,7 @@ namespace TileDesk
 
             // 缓动曲线（SmoothStep）让磁贴墙、播放器与右下角按钮同帧 60fps 丝滑淡入淡出
             ApplyVisualFadeState();
-
-            if (wallFadeCur <= 0.001 && (wallHidden || idleHidden) && !regionClearedForHide)
-            {
-                regionClearedForHide = true;
-                ApplyWindowRegion();
-            }
+            UpdateClickThrough();
         }
 
         private void ApplyVisualFadeState()
@@ -544,6 +727,7 @@ namespace TileDesk
             float widgetFade = (float)(wallEased * (1.0 - focus * 0.42));
             widgetsBar?.SetNowPlayingFade(widgetFade);
             cornerButtons?.SetOpacity(widgetFade);
+            SyncWallBackdropMask();
         }
 
         private void OnGroupFocusAlphaChanged(double alpha)
@@ -580,11 +764,12 @@ namespace TileDesk
                 return;
             }
 
-            float targetOpacity = (float)(alpha * 0.78);
+            bool perfMode = DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode);
+            float targetOpacity = (float)(alpha * (perfMode ? 0.85 : 0.78));
             if (!taskbarFocusSurfaceReady || taskbarFocusOverlay.Width != tb.Width || taskbarFocusOverlay.Height != tb.Height)
             {
                 DrawingRect scr = Native.PrimaryScreenBounds();
-                byte[] focusBytes = wallpaperFocusBlurPng;
+                byte[] focusBytes = perfMode ? null : wallpaperFocusBlurPng;
                 taskbarFocusOverlay.Render(tb.Left, tb.Top, tb.Width, tb.Height, targetOpacity, (g, w, h) =>
                 {
                     if (focusBytes != null && focusBytes.Length > 0)
@@ -600,9 +785,14 @@ namespace TileDesk
                             g.DrawImage(img, new DrawingRect(0, 0, w, h), sx, sy, sw, sh, System.Drawing.GraphicsUnit.Pixel);
                         }
                         catch { }
+                        using var dim = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(82, 10, 12, 18));
+                        g.FillRectangle(dim, 0, 0, w, h);
                     }
-                    using var dim = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(82, 10, 12, 18));
-                    g.FillRectangle(dim, 0, 0, w, h);
+                    else
+                    {
+                        using var dim = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(105, 8, 10, 18));
+                        g.FillRectangle(dim, 0, 0, w, h);
+                    }
                 });
                 taskbarFocusSurfaceReady = true;
                 taskbarFocusOverlay.SetVisible(true);
@@ -642,11 +832,23 @@ namespace TileDesk
             if (!Native.KeyDown(Native.VK_CONTROL)) return;
             e.Handled = true;
             int delta = e.GetCurrentPoint(RootGrid).Properties.MouseWheelDelta;
+            if (delta != 0) AdjustCardSizeByWheel(delta);
+        }
+
+        private void AdjustCardSizeByWheel(int delta)
+        {
             int step = delta > 0 ? 8 : -8;
-            cfg.cardWidth = Math.Clamp(cfg.cardWidth + step, 80, 200);
+            int nextW = Math.Clamp(cfg.cardWidth + step, 70, 260);
+            if (nextW == cfg.cardWidth) return;
+            cfg.cardWidth = nextW;
             cfg.cardHeight = (int)Math.Round(cfg.cardWidth * 1.495);
             cfg.Save();
             RebuildCardVisuals();
+            double viewH = RootGrid.ActualHeight > 50 ? RootGrid.ActualHeight : (Native.PrimaryWorkingArea().Height / Native.GetWindowScale(hwnd));
+            double maxOff = Math.Max(0, TileCanvas.Height - viewH);
+            double clampedOff = Math.Clamp(WallScroller.VerticalOffset, 0, maxOff);
+            WallScroller.ChangeView(0, clampedOff, 1.0f, disableAnimation: true);
+            DispatcherQueue.TryEnqueue(() => ApplyWindowRegion());
         }
 
         private void PlaceAboveDesktop()
@@ -668,10 +870,13 @@ namespace TileDesk
             if (cornerButtons != null && cornerButtons.Handle != IntPtr.Zero) ovList.Add(cornerButtons.Handle);
             if (widgetsBar != null) ovList.AddRange(widgetsBar.OverlayHandles);
             IntPtr[] overlays = ovList.ToArray();
+            var bdList = new List<IntPtr>();
+            backdropPool?.CollectVisibleHandles(bdList);
             bool IsOwnHandle(IntPtr h)
             {
                 if (h == hwnd) return true;
                 for (int i = 0; i < overlays.Length; i++) if (h == overlays[i]) return true;
+                for (int i = 0; i < bdList.Count; i++) if (h == bdList[i]) return true;
                 return false;
             }
 
@@ -692,7 +897,7 @@ namespace TileDesk
             {
                 uint flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOREDRAW;
                 IntPtr prev = aboveAnchor != IntPtr.Zero ? aboveAnchor : Native.HWND_NOTOPMOST;
-                // 浮层在主墙之上，整体紧贴壁纸正上方、所有普通应用窗口下方
+                // 浮层在主墙之上，原生 DWM 材质宿主池紧贴主墙正下方、壁纸正上方，整体位于所有普通应用窗口下方
                 for (int i = 0; i < overlays.Length; i++)
                 {
                     if (overlays[i] == IntPtr.Zero) continue;
@@ -700,6 +905,12 @@ namespace TileDesk
                     prev = overlays[i];
                 }
                 Native.SetWindowPos(hwnd, prev, 0, 0, 0, 0, flags);
+                prev = hwnd;
+                for (int i = 0; i < bdList.Count; i++)
+                {
+                    Native.SetWindowPos(bdList[i], prev, 0, 0, 0, 0, flags);
+                    prev = bdList[i];
+                }
             }
             finally { placingZOrder = false; }
         }
@@ -925,6 +1136,7 @@ namespace TileDesk
 
             double sc = Native.GetWindowScale(hwnd);
             double viewW = RootGrid.ActualWidth > 200 ? RootGrid.ActualWidth : (Native.PrimaryWorkingArea().Width / sc);
+            TileCanvas.Width = viewW;
             cols = Math.Max(1, (int)Math.Floor((viewW - pad * 2 + gap) / (cardW + gap)));
 
             var savedPos = ParseSavedPositions();
@@ -974,19 +1186,25 @@ namespace TileDesk
             LayoutCards(animate: false);
         }
 
+        private double ActiveCardOpacity() =>
+            DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode) ? 1.0 : Math.Clamp(cfg.cardOpacity, 0.1, 1.0);
+
         private CardSlot CreateCardSlot(TileEntry entry, int idx, int col, int row)
         {
             bool hasCover = entry.ArtSource != null;
             bool isNonEmptyGroup = entry.IsGroup && entry.GroupMembers != null && entry.GroupMembers.Count > 0;
+            double cardRad = hasCover ? rad : DwmBackdropTilePool.EffectiveCornerDip(cfg);
+            double cardOp = ActiveCardOpacity();
+            byte restBorderA = (byte)Math.Clamp((int)Math.Round(56.0 * cardOp), 10, 80);
 
             var container = new Grid
             {
                 Width = cardW,
                 Height = cardH,
-                CornerRadius = new CornerRadius(rad),
+                CornerRadius = new CornerRadius(cardRad),
                 // 关键修复：必须设置 Transparent 而非 null，整张无封面/分组卡片每一像素才能响应右键与拖拽命中测试！
                 Background = new SolidColorBrush(Colors.Transparent),
-                BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(56, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(restBorderA, 255, 255, 255)),
                 BorderThickness = new Thickness(1)
             };
 
@@ -994,6 +1212,8 @@ namespace TileDesk
             Canvas blurHost = null;
             Image blurBgImg = null;
             TranslateTransform blurBgShift = null;
+            Border glassPlate = null;
+            bool perfMode = DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode);
 
             if (hasCover)
             {
@@ -1008,44 +1228,47 @@ namespace TileDesk
             }
             else
             {
-                blurBgShift = new TranslateTransform();
-                blurBgImg = new Image
+                if (!perfMode)
                 {
-                    Source = wallpaperBlurSource,
-                    Width = wallDipW,
-                    Height = wallDipH,
-                    Stretch = Stretch.Fill,
-                    HorizontalAlignment = HorizontalAlignment.Left,
-                    VerticalAlignment = VerticalAlignment.Top,
-                    RenderTransform = blurBgShift,
-                    IsHitTestVisible = false
-                };
-                // 关键修复：WinUI 3 禁止在同一元素上同时用 OpacityTransition 和 RenderTransform，
-                // 将 OpacityTransition 挂在外层无 RenderTransform 的 bgCanvas 上彻底根治 UnauthorizedAccessException！
-                blurHost = new Canvas
-                {
-                    Width = cardW,
-                    Height = cardH,
-                    Opacity = Math.Clamp(cfg.cardOpacity, 0.1, 1.0),
-                    OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(160) },
-                    IsHitTestVisible = false
-                };
-                blurHost.Children.Add(blurBgImg);
-                container.Children.Add(blurHost);
+                    // 经典亚克力（默认）：1:1 物理对齐磨砂壁纸底层 + 完整大圆角 + 玻璃着色层
+                    blurBgShift = new TranslateTransform();
+                    blurBgImg = new Image
+                    {
+                        Source = wallpaperBlurSource,
+                        Width = wallDipW,
+                        Height = wallDipH,
+                        Stretch = Stretch.Fill,
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        RenderTransform = blurBgShift,
+                        IsHitTestVisible = false
+                    };
+                    blurHost = new Canvas
+                    {
+                        Width = cardW,
+                        Height = cardH,
+                        Opacity = cardOp,
+                        OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(160) },
+                        IsHitTestVisible = false
+                    };
+                    blurHost.Children.Add(blurBgImg);
+                    container.Children.Add(blurHost);
 
-                // 与 v4 100% 一致的玻璃明度 + 浓度公式：acrylicBrightness 决定着色底色明度，acrylicTintOpacity=0 时不压暗
-                byte tintV = (byte)Math.Clamp((int)Math.Round(cfg.acrylicBrightness * 255.0), 0, 255);
-                byte tintA = (byte)Math.Clamp((int)Math.Round(cfg.acrylicTintOpacity * 255.0 * cfg.cardOpacity), 0, 235);
-                if (tintA > 0)
-                {
-                    container.Children.Add(new Border
+                    byte tintV = (byte)Math.Clamp((int)Math.Round(cfg.acrylicBrightness * 255.0), 0, 255);
+                    byte tintA = (byte)Math.Clamp((int)Math.Round(cfg.acrylicTintOpacity * 255.0), 0, 235);
+                    glassPlate = new Border
                     {
                         Background = new SolidColorBrush(Windows.UI.Color.FromArgb(tintA, tintV, tintV, tintV)),
+                        Opacity = cardOp,
+                        OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(160) },
                         IsHitTestVisible = false
-                    });
+                    };
+                    container.Children.Add(glassPlate);
                 }
+                // 亚克力性能模式由底层官方 DesktopAcrylicController 全权负责着色与压光，不再重复叠 glassPlate 导致浑浊！
 
-                // 淡淡主题色微光
+                // 淡淡主题色微光（随 cardOpacity 缩放）
+                byte glowA = (byte)Math.Clamp((int)Math.Round(28.0 * cardOp), 0, 60);
                 container.Children.Add(new Border
                 {
                     IsHitTestVisible = false,
@@ -1053,12 +1276,13 @@ namespace TileDesk
                     {
                         GradientStops =
                         {
-                            new GradientStop { Color = Windows.UI.Color.FromArgb(26, entry.Tint.R, entry.Tint.G, entry.Tint.B), Offset = 0 },
+                            new GradientStop { Color = Windows.UI.Color.FromArgb(glowA, entry.Tint.R, entry.Tint.G, entry.Tint.B), Offset = 0 },
                             new GradientStop { Color = Windows.UI.Color.FromArgb(0, entry.Tint.R, entry.Tint.G, entry.Tint.B), Offset = 1 }
                         }
                     }
                 });
 
+                // 前景图标与分组迷你网格始终保持 100% 实色锐利，绝不随 cardOpacity 发灰变淡！
                 if (isNonEmptyGroup)
                 {
                     container.Children.Add(TileCardFactory.BuildGroupMiniGrid(entry, draggingOutMember));
@@ -1097,7 +1321,7 @@ namespace TileDesk
 
             var mergeHalo = new Border
             {
-                CornerRadius = new CornerRadius(rad),
+                CornerRadius = new CornerRadius(cardRad),
                 BorderThickness = new Thickness(2.4),
                 BorderBrush = new SolidColorBrush(accentColor),
                 Background = new SolidColorBrush(Windows.UI.Color.FromArgb(46, accentColor.R, accentColor.G, accentColor.B)),
@@ -1124,6 +1348,7 @@ namespace TileDesk
                 BlurHost = blurHost,
                 BlurBgImg = blurBgImg,
                 BlurBgShift = blurBgShift,
+                GlassPlate = glassPlate,
                 Col = col,
                 Row = row
             };
@@ -1216,7 +1441,10 @@ namespace TileDesk
 
         private void ShowControlMenuAtCursor()
         {
-            var items = new List<AcrylicMenuItem>
+            var items = new List<AcrylicMenuItem>();
+            if (cfg.enableAiAssistant)
+                items.Add(AcrylicMenuItem.Action("打开 AI 助手", "\uE99A", () => OpenAiChat(null, openProfilesManager: false)));
+            items.AddRange(new[]
             {
                 AcrylicMenuItem.Action("设置…", "\uE713", OpenSettings),
                 AcrylicMenuItem.Action("刷新磁贴", "\uE72C", ReloadDesktopAsync),
@@ -1227,42 +1455,148 @@ namespace TileDesk
                     cfg.Save();
                     RebuildCardVisuals();
                 }),
-                AcrylicMenuItem.Action("重新载入壁纸", "\uEB9F", () => wallpaperService.TriggerBuild(cfg)),
+            });
+            if (!DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode))
+                items.Add(AcrylicMenuItem.Action("重新载入壁纸", "\uEB9F", () => wallpaperService.TriggerBuild(cfg)));
+            items.AddRange(new[]
+            {
                 AcrylicMenuItem.Separator(),
                 AcrylicMenuItem.Toggle("隐藏原生桌面图标", SystemIntegration.DesktopIconsHidden, v => SystemIntegration.SetDesktopIcons(v)),
                 AcrylicMenuItem.Toggle("开机自动启动", SystemIntegration.AutoStartEnabled, v => SystemIntegration.SetAutoStart(v)),
                 AcrylicMenuItem.Separator(),
-                AcrylicMenuItem.Action($"TileDesk v{AppVersion.Text} · {AppVersion.Codename}", "", null, enabled: false),
+                (UpdateService.LastResult != null && UpdateService.LastResult.HasUpdate)
+                    ? AcrylicMenuItem.Action($"发现新版本 v{UpdateService.LastResult.LatestVersion}（点击更新…）", "\uE896", () => OpenSettings("system"))
+                    : AcrylicMenuItem.Action($"TileDesk v{AppVersion.Text} · 检查更新…", "\uE777", () => OpenSettings("system")),
                 AcrylicMenuItem.Action("退出 TileDesk", "\uE711", () => Close())
-            };
+            });
             AcrylicMenuWindow.ShowAtCursor(items);
         }
 
-        public void OpenSettings()
+        public void OpenSettings() => OpenSettings("wall");
+
+        public void OpenSettings(string initialTag)
         {
             if (settingsWin != null)
             {
-                try { settingsWin.Activate(); return; } catch { settingsWin = null; }
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(initialTag)) settingsWin.SelectPage(initialTag);
+                    settingsWin.Activate();
+                    return;
+                }
+                catch { settingsWin = null; }
             }
             settingsWin = new SettingsWindow(cfg, (rebuildBlur, reloadItems) =>
             {
                 accentColor = WallpaperBlurService.ResolveAccent(cfg.accentColor);
                 cornerButtons?.SetAccent(accentColor);
                 cornerButtons?.SetBottomLift(cfg.bottomLift);
-                if (rebuildBlur) wallpaperService.TriggerBuild(cfg);
+                aiEdgeTrigger?.SetAccent(accentColor);
+                aiEdgeTrigger?.ApplyConfig();
+                aiChibiNotifier?.SetAccent(accentColor);
+                aiChibiNotifier?.ApplyConfig();
+                aiChatWindow?.SetAccent(accentColor);
+                if (!cfg.enableAiAssistant) aiChatWindow?.HidePopup(immediate: true);
+                backdropPool?.ApplyConfig(cfg);
+                if (DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode))
+                {
+                    // 切到性能模式：立即释放经典壁纸纹理内存，保持 0 绘制
+                    wallpaperBlurSource = null;
+                    wallpaperFocusBlurSource = null;
+                    wallpaperGroupAcrylicSource = null;
+                    wallpaperFocusBlurPng = null;
+                    taskbarFocusSurfaceReady = false;
+                }
+                else if (rebuildBlur || wallpaperBlurSource == null)
+                {
+                    wallpaperService.TriggerBuild(cfg);
+                }
                 SetupWatchers();
                 taskbarService?.ApplyConfig();
                 widgetsBar?.ApplyConfig();
                 if (reloadItems) ReloadDesktopAsync();
                 else RebuildCardVisuals();
-            });
+            }, ExitForUpdate, initialTag, openProfiles => OpenAiChat(null, openProfiles), PreviewChibiNotifications);
             settingsWin.Closed += (s, e) => settingsWin = null;
             settingsWin.Activate();
         }
 
+        private void EnsureAiChatWindow()
+        {
+            if (aiChatWindow != null) return;
+            aiChatWindow = new AiChatWindow(cfg, accentColor)
+            {
+                OnBackgroundReplyReady = (sid, model, title) =>
+                    DispatcherQueue.TryEnqueue(() => aiChibiNotifier?.NotifyReplyReady(sid, model, title)),
+                OnSessionViewed = sid =>
+                    DispatcherQueue.TryEnqueue(() => aiChibiNotifier?.DismissSession(sid))
+            };
+            aiChatWindow.Closed += (s, e) => { if (ReferenceEquals(aiChatWindow, s)) aiChatWindow = null; };
+        }
+
+        private ScreenEdge ResolveAiChibiEdge()
+        {
+            string mode = (cfg.aiChibiEdge ?? "FollowTrigger").Trim();
+            if (string.Equals(mode, "Top", StringComparison.OrdinalIgnoreCase)) return ScreenEdge.Top;
+            if (string.Equals(mode, "Bottom", StringComparison.OrdinalIgnoreCase)) return ScreenEdge.Bottom;
+            if (string.Equals(mode, "Left", StringComparison.OrdinalIgnoreCase)) return ScreenEdge.Left;
+            if (string.Equals(mode, "Right", StringComparison.OrdinalIgnoreCase)) return ScreenEdge.Right;
+            if (string.Equals(mode, "Auto", StringComparison.OrdinalIgnoreCase))
+            {
+                var scr = Native.PrimaryScreenBounds();
+                var wa = Native.PrimaryWorkingArea();
+                if (wa.Top > scr.Top + 4) return ScreenEdge.Bottom;
+                if (wa.Bottom < scr.Bottom - 4) return ScreenEdge.Top;
+                if (wa.Left > scr.Left + 4) return ScreenEdge.Right;
+                if (wa.Right < scr.Right - 4) return ScreenEdge.Left;
+                return ScreenEdge.Bottom;
+            }
+            return aiEdgeTrigger?.ResolveEdge() ?? ScreenEdge.Bottom;
+        }
+
+        internal void OpenAiChat(ScreenEdge? fromEdge = null, bool openProfilesManager = false)
+        {
+            EnsureAiChatWindow();
+            ScreenEdge edge = fromEdge ?? aiEdgeTrigger?.ResolveEdge() ?? ScreenEdge.Bottom;
+            aiChatWindow.ShowFromEdge(edge, openProfilesManager);
+        }
+
+        internal void OpenAiChatForSession(string sessionId)
+        {
+            if (string.IsNullOrWhiteSpace(sessionId) || sessionId.StartsWith("__preview_", StringComparison.Ordinal))
+                return;
+            EnsureAiChatWindow();
+            ScreenEdge edge = aiEdgeTrigger?.ResolveEdge() ?? ScreenEdge.Bottom;
+            aiChatWindow.ShowSessionFromEdge(edge, sessionId);
+        }
+
+        private void PreviewChibiNotifications()
+        {
+            if (aiChibiNotifier == null) return;
+            if (!cfg.enableAiAssistant)
+            {
+                cfg.enableAiAssistant = true;
+                cfg.Save();
+                aiEdgeTrigger?.ApplyConfig();
+                aiChibiNotifier.ApplyConfig();
+            }
+            var demos = new (string id, string model, string title)[]
+            {
+                ("__preview_gemini", "gemini-2.5-pro", "哈基米预览"),
+                ("__preview_deepseek", "deepseek-r1", "大肥鱼预览"),
+                ("__preview_gpt", "gpt-5", "GPT 龙娘预览"),
+                ("__preview_claude", "claude-sonnet-4", "克劳德预览"),
+                ("__preview_qwen", "qwen3-max", "千问预览"),
+                ("__preview_grok", "grok-4", "Grok Ani 预览"),
+                ("__preview_generic", "custom-llm", "通用 AI 预览")
+            };
+            foreach (var d in demos)
+                aiChibiNotifier.NotifyReplyReady(d.id, d.model, d.title);
+        }
+
         private void LayoutCards(bool animate)
         {
-            if (animate) ExtendFullRegion(480);
+            if (animate) ExtendFullRegion(680);
             int maxRow = 0;
             for (int i = 0; i < cards.Count; i++)
             {
@@ -1293,8 +1627,7 @@ namespace TileDesk
 
         private void ApplyWallpaperTextureToCards()
         {
-            if (wallpaperRawSource == null || wallpaperBlurSource == null) return;
-            ApplyWallpaperTextureToImage(WallRawBgImg, wallpaperRawSource);
+            if (wallpaperBlurSource == null) return;
             foreach (CardSlot s in cards)
             {
                 if (s.BlurBgImg != null)
@@ -1309,21 +1642,9 @@ namespace TileDesk
                 groupOverlay.SyncBlurTexture(wallpaperGroupAcrylicSource ?? wallpaperBlurSource, wallpaperFocusBlurSource, wallDipW, wallDipH, winLeftDip, winTopDip);
         }
 
-        private void ApplyWallpaperTextureToImage(Image img, ImageSource src)
-        {
-            if (img == null || src == null) return;
-            img.Width = wallDipW;
-            img.Height = wallDipH;
-            img.Source = src;
-        }
-
         private void SyncAllBlurOffsets()
         {
-            if (WallRawBgShift != null)
-            {
-                WallRawBgShift.X = -winLeftDip;
-                WallRawBgShift.Y = -winTopDip;
-            }
+            if (DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode)) return;
             double scrollOff = WallScroller.VerticalOffset;
             for (int i = 0; i < cards.Count; i++)
             {
@@ -1352,23 +1673,33 @@ namespace TileDesk
                 slot.Container.BorderThickness = new Thickness(1.5);
                 // 原生 ScalarTransition 单一真相源：快速滑过任意多次也 100% 稳定变不透明，永不卡在半透明！
                 if (slot.CoverImg != null) slot.CoverImg.Opacity = 1.0;
-                else if (slot.BlurHost != null)
+                else
                 {
-                    double baseOp = Math.Clamp(cfg.cardOpacity, 0.1, 1.0);
-                    slot.BlurHost.Opacity = Math.Min(1.0, baseOp + (1.0 - baseOp) * 0.55);
+                    double baseOp = ActiveCardOpacity();
+                    double hoverOp = Math.Min(1.0, baseOp + (1.0 - baseOp) * 0.55);
+                    if (slot.BlurHost != null) slot.BlurHost.Opacity = hoverOp;
+                    if (slot.GlassPlate != null) slot.GlassPlate.Opacity = hoverOp;
                 }
                 if (!cfg.showLabels && cfg.labelsOnHover) slot.LabelPlate.Opacity = 1.0;
                 if (cfg.fluentMotion) TileCardFactory.AnimateSpringScale(slot.Container, 1.035f, -2f);
+                if (slot.CoverImg == null) ExtendFullRegion(340);
             }
             else
             {
                 if (ReferenceEquals(hoveredSlot, slot)) hoveredSlot = null;
-                slot.Container.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(56, 255, 255, 255));
+                byte restA = (byte)Math.Clamp((int)Math.Round(56.0 * ActiveCardOpacity()), 10, 80);
+                slot.Container.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(restA, 255, 255, 255));
                 slot.Container.BorderThickness = new Thickness(1);
                 if (slot.CoverImg != null) slot.CoverImg.Opacity = Math.Clamp(cfg.coverOpacity, 0.15, 1.0);
-                else if (slot.BlurHost != null) slot.BlurHost.Opacity = Math.Clamp(cfg.cardOpacity, 0.1, 1.0);
+                else
+                {
+                    double baseOp = ActiveCardOpacity();
+                    if (slot.BlurHost != null) slot.BlurHost.Opacity = baseOp;
+                    if (slot.GlassPlate != null) slot.GlassPlate.Opacity = baseOp;
+                }
                 if (!cfg.showLabels) slot.LabelPlate.Opacity = 0.0;
                 if (cfg.fluentMotion) TileCardFactory.AnimateSpringScale(slot.Container, 1.0f, 0f);
+                if (slot.CoverImg == null) ExtendFullRegion(340);
             }
         }
 
@@ -1418,7 +1749,7 @@ namespace TileDesk
                 dragPreview ??= new DragPreviewWindow();
                 double sc = Native.GetWindowScale(hwnd);
                 dragPreview.BeginDrag(slot.Entry, cardW, cardH, sc, cfg, accentColor,
-                    wallpaperRawSource, wallpaperBlurSource, wallDipW, wallDipH);
+                    wallpaperBlurSource, wallDipW, wallDipH);
                 dragDwellTimer?.Start();
             }
 
@@ -1551,6 +1882,7 @@ namespace TileDesk
                 if (string.IsNullOrEmpty(groupPath)) return;
                 var slot = cards.Find(c => c.Entry.IsGroup && string.Equals(c.Entry.Path, groupPath, StringComparison.OrdinalIgnoreCase));
                 if (slot != null) slot.Container.Opacity = visible ? 1.0 : 0.0;
+                SyncWallBackdropMask();
             };
         }
 
@@ -1581,7 +1913,8 @@ namespace TileDesk
             groupOverlay.Open(
                 group, srcLeft, srcTop, srcW, srcH, viewW, viewH,
                 wallpaperGroupAcrylicSource ?? wallpaperBlurSource, wallpaperFocusBlurSource, wallDipW, wallDipH, winLeftDip, winTopDip,
-                accentColor, springLoaded, BindGroupSourceVisibility(path));
+                accentColor, DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode),
+                cfg.perfCornerRadius, springLoaded, BindGroupSourceVisibility(path));
             ApplyWindowRegion();
         }
 
@@ -1833,8 +2166,9 @@ namespace TileDesk
             {
                 dragPreview?.EndDrag();
                 draggedSlot.Container.Opacity = 1.0;
-                ExtendFullRegion(460);
                 LayoutCards(animate: true);
+                TileCanvas.UpdateLayout();
+                ExtendFullRegion(680);
                 return;
             }
 
@@ -1875,12 +2209,13 @@ namespace TileDesk
                 SaveAllPositions();
             }
 
-            // 无缝物理接管：保持全屏区域敞开 480ms，让卡片和换位卡的完整弹簧回弹轨迹 100% 零裁切！
-            ExtendFullRegion(480);
+            // 无缝物理接管：先落位并同步提交 XAML 布局再启动 680ms 宿主追踪，彻底消除松手首帧 TransformToVisual 读到旧布局导致的错位！
             Canvas.SetLeft(draggedSlot.Container, releaseX);
             Canvas.SetTop(draggedSlot.Container, releaseY);
             draggedSlot.Container.Opacity = 1.0;
             LayoutCards(animate: true);
+            TileCanvas.UpdateLayout();
+            ExtendFullRegion(680);
             dragPreview?.EndDrag();
         }
 
@@ -1917,10 +2252,10 @@ namespace TileDesk
             dragPreview?.EndDrag();
             RemoveCardSlot(draggedSlot);
             ReplaceCardSlotVisual(groupSlot, target);
-            ApplyWindowRegion();
 
-            // 浮层切换为正常可交互态，新插入的卡片在指定格清脆弹性落定
+            // 浮层切换为正常可交互态，新插入的卡片在指定格清脆弹性落定，最后再同步材质宿主池避免冒出幽灵黑框
             popup.CommitExternalDrop(target, clampedIdx, BindGroupSourceVisibility(target.Path));
+            ApplyWindowRegion();
         }
 
         private void SaveGroupMemberOrder(TileEntry group)
@@ -1995,6 +2330,8 @@ namespace TileDesk
             if (itemIdx >= 0) items[itemIdx] = updatedEntry;
 
             CardSlot next = CreateCardSlot(updatedEntry, idx, col, row);
+            // 保留原卡片显隐状态（例如分组展开期间源分组卡处于 Opacity=0 隐藏态，原地刷新缩略图绝不可擅自恢复显示）
+            next.Container.Opacity = oldSlot.Container.Opacity;
             cards[idx] = next;
             TileCanvas.Children.Add(next.Container);
             Canvas.SetLeft(next.Container, pad + col * (cardW + gap));
@@ -2074,7 +2411,7 @@ namespace TileDesk
             dragPreview ??= new DragPreviewWindow();
             double sc = Native.GetWindowScale(hwnd);
             dragPreview.BeginDrag(member, cardW, cardH, sc, cfg, accentColor,
-                wallpaperRawSource, wallpaperBlurSource, wallDipW, wallDipH);
+                wallpaperBlurSource, wallDipW, wallDipH);
             dragPreview.MoveToScreenCenter(screenX, screenY);
         }
 

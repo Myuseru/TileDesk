@@ -83,6 +83,7 @@ namespace TileDesk
         public const int WS_EX_LAYERED = 0x00080000;
         public const int WS_EX_APPWINDOW = 0x00040000;
         public const int WS_EX_NOACTIVATE = 0x08000000;
+        public const uint LWA_ALPHA = 0x00000002;
 
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
@@ -171,6 +172,9 @@ namespace TileDesk
 
         public static int GetWindowLong(IntPtr h, int idx) => unchecked((int)GetWindowLongPtr(h, idx).ToInt64());
         public static void SetWindowLong(IntPtr h, int idx, int val) => SetWindowLongPtr(h, idx, new IntPtr(val));
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);

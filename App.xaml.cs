@@ -28,6 +28,7 @@ namespace TileDesk
         {
             bool multi = false;
             bool openSettings = false;
+            bool openAi = false;
             string[] cmd = Environment.GetCommandLineArgs();
             for (int i = 1; i < cmd.Length; i++)
             {
@@ -35,6 +36,7 @@ namespace TileDesk
                 if (a == "--multi") multi = true;
                 else if (a == "--windowed" || a == "-w") PreviewWindowed = true;
                 else if (a == "--settings" || a == "--test-settings") openSettings = true;
+                else if (a == "--ai" || a == "--test-ai") openAi = true;
                 else if (a == "--data" && i + 1 < cmd.Length) Config.SetDataOverride(cmd[++i]);
             }
 
@@ -60,6 +62,8 @@ namespace TileDesk
             wallWindow.Activate();
             if (openSettings)
                 wallWindow.DispatcherQueue.TryEnqueue(() => wallWindow.OpenSettings());
+            if (openAi)
+                wallWindow.DispatcherQueue.TryEnqueue(() => wallWindow.OpenAiChat());
         }
     }
 }

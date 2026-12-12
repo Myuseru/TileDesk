@@ -133,6 +133,22 @@ namespace TileDesk
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
 
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeoutW(
+            IntPtr hwnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeoutMs, out IntPtr result);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint flags, System.Text.StringBuilder exeName, ref uint size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private static readonly Dictionary<uint, string> ProcNameCache = new Dictionary<uint, string>();
+
         private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         private const int DWMWA_CLOAKED = 14;
         private const uint SWP_ASYNCWINDOWPOS = 0x4000;
@@ -149,6 +165,7 @@ namespace TileDesk
         private const string TapReadyEventName = "Local\\TileDeskV5TaskbarTapReady";
         private const string TapHitEventName = "Local\\TileDeskV5TaskbarTapHit";
         private const string TapStopEventName = "Local\\TileDeskV5TaskbarTapStop";
+        private const string TapRestoredEventName = "Local\\TileDeskV5TaskbarTapRestored";
 
         private const int WCA_ACCENT_POLICY = 19;
         private const uint MONITOR_DEFAULTTONEAREST = 2;
@@ -258,6 +275,7 @@ namespace TileDesk
         private EventWaitHandle tapReadyEvent;
         private EventWaitHandle tapHitEvent;
         private EventWaitHandle tapStopEvent;
+        private EventWaitHandle tapRestoredEvent;
         private uint injectedExplorerPid;
         private long nextTapRetryMs;
         private long nextHousekeepMs;
@@ -330,6 +348,8 @@ namespace TileDesk
                 tapHitEvent.Reset();
                 tapStopEvent ??= new EventWaitHandle(false, EventResetMode.ManualReset, TapStopEventName);
                 tapStopEvent.Reset();
+                tapRestoredEvent ??= new EventWaitHandle(false, EventResetMode.ManualReset, TapRestoredEventName);
+                tapRestoredEvent.Reset();
             }
             catch { }
 
@@ -348,14 +368,29 @@ namespace TileDesk
             animTimer.Stop();
             scanTimer.Stop();
             UninstallWinEventHooks();
-            try { tapStopEvent?.Set(); } catch { }
+            bool hadInjectedTap = injectedExplorerPid != 0;
+            try
+            {
+                tapRestoredEvent?.Reset();
+                tapStopEvent?.Set();
+                if (hadInjectedTap)
+                    tapRestoredEvent?.WaitOne(1200);
+            }
+            catch { }
             injectedExplorerPid = 0;
 
             foreach (var b in bars.Values)
             {
                 b.Backdrop?.SetVisible(false);
                 if (IsWindow(b.TaskbarHwnd))
+                {
                     ApplyAccent(b.TaskbarHwnd, AccentState.ACCENT_DISABLED, 0, 0);
+                    Native.SetWindowPos(b.TaskbarHwnd, IntPtr.Zero, 0, 0, 0, 0,
+                        Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | 0x0020);
+                    SendMessageTimeoutW(b.TaskbarHwnd, 0x031E, IntPtr.Zero, null, 0x0002, 500, out _);
+                    SendMessageTimeoutW(b.TaskbarHwnd, 0x031A, IntPtr.Zero, null, 0x0002, 500, out _);
+                    SendMessageTimeoutW(b.TaskbarHwnd, 0x001A, IntPtr.Zero, "ImmersiveColorSet", 0x0002, 500, out _);
+                }
                 b.Dispose();
             }
             bars.Clear();
@@ -1172,46 +1207,79 @@ namespace TileDesk
         }
 
         /// <summary>
-        /// 收集 Z 序位于当前最大化窗口之上、且可能连同投影遮挡接缝采样行的顶层浮窗（如系统托盘溢出面板、开始菜单、右键菜单、悬停预览等），
-        /// 采样时自动跳过这些区间并保留原色，彻底杜绝打开托盘/菜单把任务栏染黑！
+        /// 收集 Z 序位于当前最大化窗口之上、且可能连同投影遮挡接缝采样行的顶层浮窗（如系统托盘溢出面板、开始菜单、右键菜单、悬停预览、
+        /// Win+Shift+S 截图/录屏浮条与 Xbox Game Bar 叠层），遇到全屏系统覆层（如截图暗色遮罩 / Game Bar 全屏面板）直接返回 fullFreeze=true 冻结采样！
         /// </summary>
-        private static void CollectOccludingSpans(BarState b, int sampleY, int barW, List<(int L, int R)> spans)
+        private static void CollectOccludingSpans(BarState b, int sampleY, int barW, List<(int L, int R)> spans, out bool fullFreeze)
         {
             spans.Clear();
+            fullFreeze = false;
             IntPtr maxHwnd = b.MaxHwnd;
-            if (maxHwnd == IntPtr.Zero || !IsWindow(maxHwnd)) return;
+            bool hasMax = maxHwnd != IntPtr.Zero && IsWindow(maxHwnd);
 
-            GetWindowThreadProcessId(maxHwnd, out uint maxPid);
-            int maxPopupW = (int)(barW * 0.75); // 托盘溢出/开始菜单/快捷设置/右键菜单/预览均远小于 75% 屏宽，避免全屏隐形宿主窗误锁死采样！
+            uint maxPid = 0;
+            if (hasMax) GetWindowThreadProcessId(maxHwnd, out maxPid);
+            int maxPopupW = (int)(barW * 0.75); // 普通浮窗（托盘/菜单/预览）远小于 75% 屏宽
+            int fullOverlayW = (int)(barW * 0.65); // 系统截图遮罩 / Game Bar 全屏叠层宽度阈值
             const int padX = 26;
             const int padY = 30;
+            bool freezeHit = false;
+
             Native.EnumWindows((h, lp) =>
             {
-                if (h == maxHwnd) return false; // 已到达最大化窗口本身，下面不会遮挡它
+                if (hasMax && h == maxHwnd) return false; // 已到达最大化窗口本身，下面不会遮挡它
                 if (!IsWindowVisible(h) || IsIconic(h)) return true;
 
-                // 跳过系统隐藏/隐形 UWP 窗口（Cloaked）、纯穿透浮层与全透明占位窗口
+                // 跳过系统隐藏/隐形 UWP 窗口（Cloaked）与近全透明占位窗口
                 if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
                     return true;
                 int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
-                if ((ex & Native.WS_EX_TRANSPARENT) != 0) return true;
                 if ((ex & Native.WS_EX_LAYERED) != 0 &&
                     GetLayeredWindowAttributes(h, out _, out byte la, out uint lf) &&
                     (lf & LWA_ALPHA) != 0 && la <= 8)
                     return true;
 
-                // 注意：不能跳过 Windows.UI.Core.CoreWindow，因为开始菜单/快捷设置/通知中心浮窗就属于它（隐藏态已被 DWMWA_CLOAKED 过滤）
-                var sb = new System.Text.StringBuilder(64);
-                Native.GetClassName(h, sb, sb.Capacity);
-                string cls = sb.ToString();
-                if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
-                    cls == "TileDeskV5LayeredOverlay" || cls == "Progman" || cls == "WorkerW")
-                    return true;
+                bool sysOverlay = IsSystemCaptureOrOverlayWindow(h, ex);
+
+                // 普通穿透浮层跳过，但系统截图/录屏框/Game Bar 置顶监控小组件即使带 WS_EX_TRANSPARENT 视觉上仍遮挡像素，必须拦截！
+                if (!sysOverlay && (ex & Native.WS_EX_TRANSPARENT) != 0) return true;
+
+                if (!sysOverlay)
+                {
+                    if (!hasMax) return true; // 无最大化窗口时仅需检测全屏系统截图/Game Bar 覆层以防污染桌面参考色
+
+                    // 注意：不能跳过 Windows.UI.Core.CoreWindow，因为开始菜单/快捷设置/通知中心浮窗就属于它（隐藏态已被 DWMWA_CLOAKED 过滤）
+                    var sb = new System.Text.StringBuilder(64);
+                    Native.GetClassName(h, sb, sb.Capacity);
+                    string cls = sb.ToString();
+                    if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
+                        cls == "TileDeskV5LayeredOverlay" || cls == "Progman" || cls == "WorkerW")
+                        return true;
+                }
 
                 if (!Native.GetWindowRect(h, out RECT rc)) return true;
                 int rw = rc.Right - rc.Left;
                 int rh = rc.Bottom - rc.Top;
-                if (rw < 12 || rh < 12 || rw >= maxPopupW) return true;
+                if (rw < 12 || rh < 12) return true;
+                if (rc.Right <= b.BarRect.Left || rc.Left >= b.BarRect.Right) return true;
+
+                if (sysOverlay)
+                {
+                    // 全屏截图暗色遮罩 / Game Bar 全屏叠层跨过采样行：整条任务栏冻结取色，原色纹丝不动！
+                    if (rw >= fullOverlayW && sampleY >= rc.Top - padY && sampleY <= rc.Bottom + padY)
+                    {
+                        freezeHit = true;
+                        return false;
+                    }
+                    // 局部截图工具栏 / 录屏控制条 / Game Bar 悬浮小组件：按遮挡区段精确豁免
+                    if (sampleY >= rc.Top - padY && sampleY <= rc.Bottom + padY)
+                    {
+                        spans.Add((rc.Left - padX, rc.Right + padX));
+                    }
+                    return true;
+                }
+
+                if (rw >= maxPopupW) return true;
 
                 // 若同进程弹出的大面积子覆盖层（如 QQ 音乐全屏歌词页）覆盖超过半屏宽，它本身就是主视觉内容，不视为遮挡
                 if (maxPid != 0 && rw >= barW / 2)
@@ -1226,6 +1294,8 @@ namespace TileDesk
                 }
                 return true;
             }, IntPtr.Zero);
+
+            fullFreeze = freezeHit;
         }
 
         private static bool IsSpanOccluded(int screenX, List<(int L, int R)> spans)
@@ -1260,9 +1330,10 @@ namespace TileDesk
                     ? Math.Min(mi.rcMonitor.Bottom - 2, b.BarRect.Bottom + 2)
                     : Math.Max(mi.rcMonitor.Top + 2, b.BarRect.Top - 2);
 
+                CollectOccludingSpans(b, sampleY, bw, b.OccludedSpans, out bool fullFreeze);
+                if (fullFreeze) return false;
                 bool checkOcclude = fallbackRgb != null && b.MaxHwnd != IntPtr.Zero;
-                if (checkOcclude) CollectOccludingSpans(b, sampleY, bw, b.OccludedSpans);
-                else b.OccludedSpans.Clear();
+                if (!checkOcclude) b.OccludedSpans.Clear();
 
                 IntPtr sdc = Native.GetDC(IntPtr.Zero);
                 if (sdc == IntPtr.Zero) return false;
@@ -1505,14 +1576,74 @@ namespace TileDesk
             }, IntPtr.Zero);
         }
 
+        private static string GetProcessBaseName(IntPtr hwnd)
+        {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0) return "";
+            if (ProcNameCache.TryGetValue(pid, out string cached)) return cached;
+
+            string name = "";
+            IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc != IntPtr.Zero)
+            {
+                try
+                {
+                    var sb = new System.Text.StringBuilder(260);
+                    uint sz = (uint)sb.Capacity;
+                    if (QueryFullProcessImageNameW(hProc, 0, sb, ref sz) && sz > 0)
+                        name = Path.GetFileNameWithoutExtension(sb.ToString());
+                }
+                catch { }
+                finally { CloseHandle(hProc); }
+            }
+
+            if (ProcNameCache.Count > 128) ProcNameCache.Clear();
+            ProcNameCache[pid] = name;
+            return name;
+        }
+
+        /// <summary>
+        /// 识别 Win+Shift+S 截图/录屏覆层（ScreenClippingHost / SnippingTool 置顶无边框覆层）与
+        /// Xbox Game Bar（GameBar / GameBarElevatedFT / GameBarFTServer）及常见置顶截图浮层，
+        /// 既防止误判为最大化窗口，也在取色采样时自动冻结或跳过。
+        /// </summary>
+        private static bool IsSystemCaptureOrOverlayWindow(IntPtr h, int exStyle)
+        {
+            bool isTopMost = (exStyle & Native.WS_EX_TOPMOST) != 0;
+            int style = Native.GetWindowLong(h, Native.GWL_STYLE);
+            bool hasCaption = (style & Native.WS_CAPTION) == Native.WS_CAPTION;
+            // 普通带标题栏且非置顶的应用窗口（包括正常最大化查看的“截图工具”编辑窗）直接快速放行，零进程查询开销
+            if (!isTopMost && hasCaption) return false;
+
+            string proc = GetProcessBaseName(h);
+            if (string.IsNullOrEmpty(proc)) return false;
+
+            if (string.Equals(proc, "ScreenClippingHost", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proc, "SnippingTool", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proc, "GameBar", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proc, "GameBarElevatedFT", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proc, "GameBarFTServer", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proc, "Snipaste", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proc, "PixPin", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proc, "ShareX", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
         private static bool IsIgnoredShellWindow(IntPtr h)
         {
             var sb = new System.Text.StringBuilder(128);
             Native.GetClassName(h, sb, sb.Capacity);
             string cls = sb.ToString();
-            return cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" ||
-                   cls == "Shell_SecondaryTrayWnd" || cls == "Windows.UI.Core.CoreWindow" ||
-                   cls == "TileDeskV5LayeredOverlay";
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" ||
+                cls == "Shell_SecondaryTrayWnd" || cls == "Windows.UI.Core.CoreWindow" ||
+                cls == "TileDeskV5LayeredOverlay")
+                return true;
+
+            int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+            return IsSystemCaptureOrOverlayWindow(h, ex);
         }
 
         public void Dispose()
@@ -1523,6 +1654,7 @@ namespace TileDesk
             try { tapHitEvent?.Dispose(); tapHitEvent = null; } catch { }
             try { tapReadyEvent?.Dispose(); tapReadyEvent = null; } catch { }
             try { tapStopEvent?.Dispose(); tapStopEvent = null; } catch { }
+            try { tapRestoredEvent?.Dispose(); tapRestoredEvent = null; } catch { }
         }
     }
 }

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.Graphics.Imaging;
 using Windows.Media.Control;
@@ -42,8 +43,18 @@ namespace TileDesk
         private int coverVersion;
         private bool disposed;
         private string lastCoverKey = "";
+        private string lastCoverRawSig = "";
+        private string prevTrackCoverRawSig = "";
         private byte[] lastCoverBytes;
-        private bool coverRetryScheduled;
+
+        // 串行化刷新 + 合并短时间突发事件，彻底消除切歌并发竞态覆盖
+        private readonly SemaphoreSlim refreshGate = new SemaphoreSlim(1, 1);
+        private int refreshQueued;
+        private int queuedCheckCover;
+        private CancellationTokenSource coverRetryCts;
+
+        private static readonly int[] MissingCoverDelaysMs = { 200, 300, 500, 800, 1200, 1800, 2500 };
+        private static readonly int[] StaleCoverDelaysMs = { 250, 450, 800, 1400, 2200 };
 
         public volatile NowPlayingState Latest = new NowPlayingState();
         public event Action<NowPlayingState> Changed;
@@ -70,9 +81,9 @@ namespace TileDesk
                 {
                     try
                     {
-                        session.MediaPropertiesChanged -= OnSessionChanged;
-                        session.PlaybackInfoChanged -= OnSessionChanged;
-                        session.TimelinePropertiesChanged -= OnSessionChanged;
+                        session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                        session.PlaybackInfoChanged -= OnPlaybackOrTimelineChanged;
+                        session.TimelinePropertiesChanged -= OnPlaybackOrTimelineChanged;
                     }
                     catch { }
                 }
@@ -86,22 +97,62 @@ namespace TileDesk
 
                 if (session != null)
                 {
-                    session.MediaPropertiesChanged += OnSessionChanged;
-                    session.PlaybackInfoChanged += OnSessionChanged;
-                    session.TimelinePropertiesChanged += OnSessionChanged;
-                    _ = RefreshStateAsync();
+                    session.MediaPropertiesChanged += OnMediaPropertiesChanged;
+                    session.PlaybackInfoChanged += OnPlaybackOrTimelineChanged;
+                    session.TimelinePropertiesChanged += OnPlaybackOrTimelineChanged;
+                    RequestRefresh(checkCover: true);
                 }
                 else
                 {
+                    CancelCoverRetry();
+                    lastCoverKey = "";
+                    lastCoverRawSig = "";
+                    prevTrackCoverRawSig = "";
+                    lastCoverBytes = null;
                     Publish(new NowPlayingState { Version = ++version });
                 }
             }
             catch { }
         }
 
-        private void OnSessionChanged(GlobalSystemMediaTransportControlsSession s, object args) => _ = RefreshStateAsync();
+        private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession s, object args) => RequestRefresh(checkCover: true);
+        private void OnPlaybackOrTimelineChanged(GlobalSystemMediaTransportControlsSession s, object args) => RequestRefresh(checkCover: false);
 
-        private async Task RefreshStateAsync()
+        private void RequestRefresh(bool checkCover)
+        {
+            if (disposed) return;
+            if (checkCover) Interlocked.Exchange(ref queuedCheckCover, 1);
+            if (Interlocked.Exchange(ref refreshQueued, 1) == 0)
+                _ = DrainRefreshQueueAsync();
+        }
+
+        private async Task DrainRefreshQueueAsync()
+        {
+            try
+            {
+                while (!disposed)
+                {
+                    await refreshGate.WaitAsync();
+                    try
+                    {
+                        if (disposed) return;
+                        Interlocked.Exchange(ref refreshQueued, 0);
+                        bool checkCover = Interlocked.Exchange(ref queuedCheckCover, 0) != 0;
+                        await RefreshStateCoreAsync(checkCover);
+                    }
+                    finally
+                    {
+                        try { refreshGate.Release(); } catch { }
+                    }
+
+                    if (Volatile.Read(ref refreshQueued) == 0) break;
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch { }
+        }
+
+        private async Task RefreshStateCoreAsync(bool forceCheckCover)
         {
             var cur = session;
             if (disposed || cur == null) return;
@@ -115,32 +166,51 @@ namespace TileDesk
                 string artist = (media?.Artist ?? "").Trim();
                 string cKey = title + "|" + artist;
                 bool keyChanged = cKey != lastCoverKey;
-                byte[] cover = keyChanged ? null : lastCoverBytes;
 
-                // 关键修复 1：切歌时许多播放器先发标题再异步补发 Thumbnail，不能因为首次 Thumbnail 为空就锁死 cKey！
-                if (keyChanged || lastCoverBytes == null)
+                if (keyChanged)
                 {
-                    if (media?.Thumbnail != null)
+                    // 切歌瞬间记录上一首封面指纹，用于识别播放器滞后返回的“旧封面”
+                    CancelCoverRetry();
+                    prevTrackCoverRawSig = lastCoverRawSig;
+                    lastCoverKey = cKey;
+                }
+
+                // 只要切歌、收到 MediaPropertiesChanged、或当前封面缺失，都校验 Thumbnail 原始字节指纹
+                if (keyChanged || forceCheckCover || lastCoverBytes == null)
+                {
+                    var thumb = await ReadThumbnailIfChangedAsync(media?.Thumbnail, lastCoverRawSig);
+                    if (thumb.HasImage)
                     {
-                        byte[] decoded = await ReadThumbnailAsPngAsync(media.Thumbnail);
-                        if (decoded != null && decoded.Length > 32)
+                        if (!thumb.Unchanged && thumb.PngBytes != null && thumb.PngBytes.Length > 32)
                         {
-                            cover = decoded;
+                            lastCoverBytes = thumb.PngBytes;
+                            lastCoverRawSig = thumb.RawSig;
                             coverVersion++;
                         }
-                    }
-                    lastCoverKey = cKey;
-                    lastCoverBytes = cover;
 
-                    // 若当前有歌但封面尚未就绪，延迟 750ms 主动再补查一次（应对网易云/QQ音乐/浏览器异步加载封面）
-                    if (cover == null && !string.IsNullOrEmpty(title) && !coverRetryScheduled)
-                    {
-                        coverRetryScheduled = true;
-                        _ = Task.Delay(750).ContinueWith(_ =>
+                        // 若切歌瞬间拿到的仍是上一首歌同指纹封面，先展示防闪烁，同时后台低开销复查真封面是否补发
+                        if (keyChanged && !string.IsNullOrEmpty(prevTrackCoverRawSig) && lastCoverRawSig == prevTrackCoverRawSig)
                         {
-                            coverRetryScheduled = false;
-                            if (!disposed) _ = RefreshStateAsync();
-                        });
+                            ScheduleCoverRetry(cKey, StaleCoverDelaysMs);
+                        }
+                        else if (!string.IsNullOrEmpty(lastCoverRawSig) && lastCoverRawSig != prevTrackCoverRawSig)
+                        {
+                            prevTrackCoverRawSig = "";
+                            CancelCoverRetry();
+                        }
+                    }
+                    else if (keyChanged)
+                    {
+                        // 切歌时播放器暂未提供封面：清掉旧歌封面并启动高响应阶梯补查
+                        if (lastCoverBytes != null) coverVersion++;
+                        lastCoverBytes = null;
+                        lastCoverRawSig = "";
+                        if (!string.IsNullOrEmpty(title))
+                            ScheduleCoverRetry(cKey, MissingCoverDelaysMs);
+                    }
+                    else if (lastCoverBytes == null && !string.IsNullOrEmpty(title) && coverRetryCts == null)
+                    {
+                        ScheduleCoverRetry(cKey, MissingCoverDelaysMs);
                     }
                 }
 
@@ -159,7 +229,7 @@ namespace TileDesk
                     CanNext = ctrl?.IsNextEnabled ?? true,
                     CanPlay = ctrl?.IsPlayEnabled ?? true,
                     CanPause = ctrl?.IsPauseEnabled ?? true,
-                    CoverBytes = cover,
+                    CoverBytes = lastCoverBytes,
                     CoverKey = cKey,
                     CoverVersion = coverVersion,
                     Version = ++version
@@ -168,19 +238,88 @@ namespace TileDesk
             catch { }
         }
 
-        /// <summary>
-        /// 关键修复 2：用 WinRT WIC BitmapDecoder 硬件解码 SMTC 缩略图（原生支持 WebP/AVIF/JPG/PNG/BMP）
-        /// 并重编码为标准 PNG，彻底解决浏览器/网易云/Spotify 返回 WebP 导致 GDI+ 无法显示封面的问题！
-        /// </summary>
-        private static async Task<byte[]> ReadThumbnailAsPngAsync(IRandomAccessStreamReference thumbRef)
+        private void ScheduleCoverRetry(string expectedKey, int[] delaysMs)
         {
+            CancelCoverRetry();
+            if (disposed || string.IsNullOrEmpty(expectedKey)) return;
+
+            var cts = new CancellationTokenSource();
+            coverRetryCts = cts;
+            CancellationToken ct = cts.Token;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    foreach (int delay in delaysMs)
+                    {
+                        await Task.Delay(delay, ct);
+                        if (disposed || ct.IsCancellationRequested || lastCoverKey != expectedKey) return;
+                        RequestRefresh(checkCover: true);
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch { }
+                finally
+                {
+                    if (ReferenceEquals(coverRetryCts, cts)) coverRetryCts = null;
+                    try { cts.Dispose(); } catch { }
+                }
+            }, ct);
+        }
+
+        private void CancelCoverRetry()
+        {
+            var cts = Interlocked.Exchange(ref coverRetryCts, null);
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+            }
+        }
+
+        private readonly struct ThumbReadResult
+        {
+            public readonly bool HasImage;
+            public readonly bool Unchanged;
+            public readonly string RawSig;
+            public readonly byte[] PngBytes;
+
+            public ThumbReadResult(bool hasImage, bool unchanged, string rawSig, byte[] pngBytes)
+            {
+                HasImage = hasImage;
+                Unchanged = unchanged;
+                RawSig = rawSig;
+                PngBytes = pngBytes;
+            }
+        }
+
+        /// <summary>
+        /// 先对 SMTC 原始缩略图流做极轻量指纹比对（未变化直接跳过解码），变化时再用 WinRT WIC
+        /// 硬件解码（兼容 WebP/AVIF/JPG/PNG/BMP）并重编码为标准 PNG。
+        /// </summary>
+        private static async Task<ThumbReadResult> ReadThumbnailIfChangedAsync(IRandomAccessStreamReference thumbRef, string currentRawSig)
+        {
+            if (thumbRef == null) return default;
             try
             {
                 using IRandomAccessStreamWithContentType s = await thumbRef.OpenReadAsync();
-                if (s == null || s.Size == 0 || s.Size > 8 * 1024 * 1024) return null;
+                if (s == null || s.Size == 0 || s.Size > 8 * 1024 * 1024) return default;
+
+                byte[] rawBytes;
+                using (var rawMs = new MemoryStream((int)Math.Min(s.Size, 512 * 1024)))
+                {
+                    await s.AsStreamForRead().CopyToAsync(rawMs);
+                    rawBytes = rawMs.ToArray();
+                }
+                if (rawBytes.Length <= 32) return default;
+
+                string rawSig = ComputeRawSig(rawBytes);
+                if (!string.IsNullOrEmpty(currentRawSig) && rawSig == currentRawSig)
+                    return new ThumbReadResult(true, true, rawSig, null);
 
                 try
                 {
+                    s.Seek(0);
                     BitmapDecoder decoder = await BitmapDecoder.CreateAsync(s);
                     using SoftwareBitmap sb = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
                     using var outStream = new InMemoryRandomAccessStream();
@@ -188,19 +327,28 @@ namespace TileDesk
                     encoder.SetSoftwareBitmap(sb);
                     await encoder.FlushAsync();
                     outStream.Seek(0);
-                    using var ms = new MemoryStream();
-                    await outStream.AsStreamForRead().CopyToAsync(ms);
-                    return ms.ToArray();
+                    using var pngMs = new MemoryStream();
+                    await outStream.AsStreamForRead().CopyToAsync(pngMs);
+                    byte[] png = pngMs.ToArray();
+                    return new ThumbReadResult(true, false, rawSig, png.Length > 32 ? png : rawBytes);
                 }
                 catch
                 {
-                    s.Seek(0);
-                    using var ms = new MemoryStream();
-                    await s.AsStreamForRead().CopyToAsync(ms);
-                    return ms.ToArray();
+                    return new ThumbReadResult(true, false, rawSig, rawBytes);
                 }
             }
-            catch { return null; }
+            catch { return default; }
+        }
+
+        private static string ComputeRawSig(byte[] data)
+        {
+            ulong h = 14695981039346656037UL;
+            for (int i = 0; i < data.Length; i++)
+            {
+                h ^= data[i];
+                h *= 1099511628211UL;
+            }
+            return $"{data.Length}:{h:X16}";
         }
 
         private void Publish(NowPlayingState st)
@@ -210,23 +358,47 @@ namespace TileDesk
         }
 
         public async void TogglePlayPause() { try { if (session != null) await session.TryTogglePlayPauseAsync(); } catch { } }
-        public async void Previous() { try { if (session != null) await session.TrySkipPreviousAsync(); } catch { } }
-        public async void Next() { try { if (session != null) await session.TrySkipNextAsync(); } catch { } }
+        public async void Previous()
+        {
+            try
+            {
+                if (session != null)
+                {
+                    await session.TrySkipPreviousAsync();
+                    _ = Task.Delay(320).ContinueWith(_ => RequestRefresh(checkCover: true));
+                }
+            }
+            catch { }
+        }
+        public async void Next()
+        {
+            try
+            {
+                if (session != null)
+                {
+                    await session.TrySkipNextAsync();
+                    _ = Task.Delay(320).ContinueWith(_ => RequestRefresh(checkCover: true));
+                }
+            }
+            catch { }
+        }
 
         public void Dispose()
         {
             disposed = true;
+            CancelCoverRetry();
             if (session != null)
             {
                 try
                 {
-                    session.MediaPropertiesChanged -= OnSessionChanged;
-                    session.PlaybackInfoChanged -= OnSessionChanged;
-                    session.TimelinePropertiesChanged -= OnSessionChanged;
+                    session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                    session.PlaybackInfoChanged -= OnPlaybackOrTimelineChanged;
+                    session.TimelinePropertiesChanged -= OnPlaybackOrTimelineChanged;
                 }
                 catch { }
                 session = null;
             }
+            try { refreshGate.Dispose(); } catch { }
         }
     }
 }

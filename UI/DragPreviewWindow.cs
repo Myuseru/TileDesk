@@ -1,5 +1,6 @@
 using System;
 using Microsoft.UI;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -9,41 +10,30 @@ using WinRT.Interop;
 namespace TileDesk
 {
     /// <summary>
-    /// 独立纯 GPU 拖拽悬浮卡片（与未拖拽桌面卡片 100% 同源模糊度与透明度）：
-    ///   · 不再使用系统写死 ~30px 重模糊的 DesktopAcrylicController，而是与桌面卡片共享同一套
-    ///     全屏原图/磨砂壁纸显存纹理（严格遵循你的 acrylicBlur/acrylicSaturation/acrylicTintOpacity/cardOpacity/coverOpacity）；
-    ///   · 随光标每帧零拷贝平移 TranslateTransform，120Hz+ 实时严丝合缝对齐背后壁纸，抓起前后模糊度与透明度 100% 零跳变！
+    /// 双模式亚克力拖拽悬浮卡片（与主墙 100% 同源）：
+    ///   · 经典亚克力（默认 Acrylic）：复用主墙 1:1 物理对齐磨砂壁纸纹理随光标 120Hz 平移，抓起前后画质、大圆角与透明度零跳变；
+    ///   · 亚克力性能模式（AcrylicPerformance）：零壁纸绘制，使用 CustomHostBlurBackdrop（0..32px GPU 实时模糊，支持动态壁纸）；
+    ///   · 有封面卡片：统一使用 TransparentBackdrop 直透底层。
     /// </summary>
     internal sealed class DragPreviewWindow : Window
     {
         private readonly IntPtr hwnd;
         private readonly Grid cardRoot;
         private readonly Canvas bgCanvas;
-        private readonly Image rawBgImg;
-        private readonly TranslateTransform rawBgShift;
         private readonly Image blurBgImg;
         private readonly TranslateTransform blurBgShift;
         private readonly Grid contentHost;
         private readonly Border mergeOverlay;
+        private AcrylicBackdropHandle nativeBackdrop;
+        private string activeBackdropMode;
 
         private int curPxW = 120, curPxH = 180;
         private double curScale = 1.0;
+        private bool useWallpaperDragBg;
         private bool mergeHoverActive;
 
         public DragPreviewWindow()
         {
-            SystemBackdrop = null;
-
-            rawBgShift = new TranslateTransform();
-            rawBgImg = new Image
-            {
-                Stretch = Stretch.Fill,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Top,
-                RenderTransform = rawBgShift,
-                IsHitTestVisible = false
-            };
-
             blurBgShift = new TranslateTransform();
             blurBgImg = new Image
             {
@@ -53,9 +43,7 @@ namespace TileDesk
                 RenderTransform = blurBgShift,
                 IsHitTestVisible = false
             };
-
-            bgCanvas = new Canvas { IsHitTestVisible = false };
-            bgCanvas.Children.Add(rawBgImg);
+            bgCanvas = new Canvas { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
             bgCanvas.Children.Add(blurBgImg);
 
             contentHost = new Grid();
@@ -72,6 +60,7 @@ namespace TileDesk
             cardRoot = new Grid
             {
                 RequestedTheme = ElementTheme.Dark,
+                Background = new SolidColorBrush(Colors.Transparent),
                 CornerRadius = new CornerRadius(12),
                 BorderThickness = new Thickness(1.5),
                 BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(190, 255, 255, 255))
@@ -83,6 +72,8 @@ namespace TileDesk
 
             hwnd = WindowNative.GetWindowHandle(this);
             ConfigureBorderlessTopmost();
+            AcrylicBackdropHandle.EnableTransparentWindow(this, hwnd);
+            activeBackdropMode = "Transparent";
         }
 
         private void ConfigureBorderlessTopmost()
@@ -102,18 +93,51 @@ namespace TileDesk
             Native.SetWindowLong(hwnd, Native.GWL_STYLE, (style & ~(Native.WS_CAPTION | Native.WS_THICKFRAME | Native.WS_BORDER)) | Native.WS_POPUP);
             int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
             Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE,
-                (ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT) & ~Native.WS_EX_APPWINDOW);
+                (ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT) & ~(Native.WS_EX_APPWINDOW | Native.WS_EX_LAYERED));
 
             Native.SetImmersiveDarkMode(hwnd, true);
-            Native.SetCornerPreference(hwnd, Native.DWMWCP_DONOTROUND);
+            Native.SetCornerPreference(hwnd, Native.DWMWCP_ROUND);
             Native.SetBorderColorNone(hwnd);
+        }
+
+        private void ApplyDragBackdrop(bool usePerfNativeBlur, Config cfg)
+        {
+            if (!usePerfNativeBlur)
+            {
+                if (!string.Equals(activeBackdropMode, "Transparent", StringComparison.Ordinal))
+                {
+                    nativeBackdrop?.Dispose(); nativeBackdrop = null;
+                    AcrylicBackdropHandle.EnableTransparentWindow(this, hwnd);
+                    Native.SetCornerPreference(hwnd, Native.DWMWCP_DONOTROUND);
+                    activeBackdropMode = "Transparent";
+                }
+                return;
+            }
+
+            byte tintV = (byte)Math.Clamp((int)Math.Round(cfg.perfAcrylicBrightness * 255.0), 8, 245);
+            float lumOp = (float)Math.Clamp(cfg.perfAcrylicLuminosity, 0.0, 0.95);
+            float tintOp = Math.Clamp(lumOp * 0.45f, 0f, 0.55f);
+
+            Native.SetCornerPreference(hwnd, DwmBackdropTilePool.CornerPreferenceForDip(cfg.perfCornerRadius));
+            Native.SetImmersiveDarkMode(hwnd, tintV <= 155);
+
+            if (string.Equals(activeBackdropMode, "AcrylicPerformance", StringComparison.Ordinal) && nativeBackdrop != null)
+            {
+                nativeBackdrop.UpdateParams(DesktopAcrylicKind.Thin, tintOp, lumOp, tintV, tintV, tintV);
+                return;
+            }
+
+            nativeBackdrop?.Dispose(); nativeBackdrop = null;
+            try { SystemBackdrop = null; } catch { }
+            nativeBackdrop = AcrylicBackdropHandle.Attach(this, DesktopAcrylicKind.Thin, tintOp, lumOp, tintV, tintV, tintV);
+            activeBackdropMode = "AcrylicPerformance";
         }
 
         public void BeginDrag(
             TileEntry entry,
             double cardWdip, double cardHdip, double scale,
             Config cfg, Windows.UI.Color accent,
-            ImageSource rawSource, ImageSource blurSource, double wallDipW, double wallDipH)
+            ImageSource blurSource = null, double wallDipW = 1920, double wallDipH = 1080)
         {
             curScale = Math.Max(1.0, scale);
             double dipW = Math.Max(48, cardWdip * 1.04);
@@ -121,20 +145,31 @@ namespace TileDesk
             curPxW = (int)Math.Round(dipW * curScale);
             curPxH = (int)Math.Round(dipH * curScale);
 
-            bgCanvas.Width = dipW;
-            bgCanvas.Height = dipH;
-
-            rawBgImg.Width = wallDipW;
-            rawBgImg.Height = wallDipH;
-            rawBgImg.Source = rawSource;
-
             bool hasCover = entry.ArtSource != null;
-            blurBgImg.Width = wallDipW;
-            blurBgImg.Height = wallDipH;
-            blurBgImg.Source = hasCover ? null : blurSource;
-            blurBgImg.Opacity = hasCover ? 0.0 : Math.Clamp(cfg.cardOpacity, 0.1, 1.0);
+            bool perfMode = DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode);
+            bool usePerfNativeBlur = !hasCover && perfMode;
+            ApplyDragBackdrop(usePerfNativeBlur, cfg);
 
-            double rad = Math.Clamp(cfg.cornerRadius, 0, 26);
+            useWallpaperDragBg = !hasCover && !perfMode && blurSource != null;
+            if (useWallpaperDragBg)
+            {
+                blurBgImg.Width = wallDipW;
+                blurBgImg.Height = wallDipH;
+                blurBgImg.Source = blurSource;
+                bgCanvas.Width = dipW;
+                bgCanvas.Height = dipH;
+                bgCanvas.Opacity = Math.Clamp(cfg.cardOpacity, 0.1, 1.0);
+                bgCanvas.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                blurBgImg.Source = null;
+                bgCanvas.Visibility = Visibility.Collapsed;
+            }
+
+            double rad = usePerfNativeBlur
+                ? DwmBackdropTilePool.EffectiveCornerDip(cfg)
+                : Math.Clamp(cfg.cornerRadius, 0, 32);
             cardRoot.CornerRadius = new CornerRadius(rad);
             cardRoot.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(200, accent.R, accent.G, accent.B));
             mergeOverlay.CornerRadius = new CornerRadius(rad);
@@ -143,11 +178,6 @@ namespace TileDesk
             mergeOverlay.Opacity = 0;
             mergeHoverActive = false;
             TileCardFactory.AnimateSpringScale(contentHost, 1.0f, 0f);
-
-            // 用与 cardRoot 完全一致的圆角半径裁切窗口物理区域，彻底消除 DWMWCP_ROUND (8px) 与大圆角之间的四个小黑角！
-            int rr = Math.Max(2, (int)Math.Round(rad * 2.0 * curScale));
-            IntPtr rgn = Native.CreateRoundRectRgn(0, 0, curPxW + 1, curPxH + 1, rr, rr);
-            if (rgn != IntPtr.Zero) Native.SetWindowRgn(hwnd, rgn, true);
 
             contentHost.Children.Clear();
 
@@ -162,16 +192,18 @@ namespace TileDesk
             }
             else
             {
-                // 与未拖拽桌面卡片 100% 相同的着色明度、浓度与淡淡主题微光
-                byte tintV = (byte)Math.Clamp((int)Math.Round(cfg.acrylicBrightness * 255.0), 0, 255);
-                byte tintA = (byte)Math.Clamp((int)Math.Round(cfg.acrylicTintOpacity * 255.0 * cfg.cardOpacity), 0, 235);
-                if (tintA > 0)
+                if (!perfMode)
                 {
-                    contentHost.Children.Add(new Border
+                    byte tintV = (byte)Math.Clamp((int)Math.Round(cfg.acrylicBrightness * 255.0), 0, 255);
+                    byte tintA = (byte)Math.Clamp((int)Math.Round(cfg.acrylicTintOpacity * 255.0 * cfg.cardOpacity), 0, 235);
+                    if (tintA > 0)
                     {
-                        Background = new SolidColorBrush(Windows.UI.Color.FromArgb(tintA, tintV, tintV, tintV)),
-                        IsHitTestVisible = false
-                    });
+                        contentHost.Children.Add(new Border
+                        {
+                            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(tintA, tintV, tintV, tintV)),
+                            IsHitTestVisible = false
+                        });
+                    }
                 }
 
                 contentHost.Children.Add(new Border
@@ -213,20 +245,16 @@ namespace TileDesk
         {
             int x = screenX - curPxW / 2;
             int y = screenY - curPxH / 2;
-
-            // 每帧 1:1 对齐物理屏幕绝对坐标，抓起与静止模糊度、透明度完全零误差一致！
-            double ox = -(x / curScale);
-            double oy = -(y / curScale);
-            rawBgShift.X = ox;
-            rawBgShift.Y = oy;
-            blurBgShift.X = ox;
-            blurBgShift.Y = oy;
+            if (useWallpaperDragBg)
+            {
+                blurBgShift.X = -x / curScale;
+                blurBgShift.Y = -y / curScale;
+            }
 
             Native.SetWindowPos(hwnd, Native.HWND_TOPMOST, x, y, curPxW, curPxH,
                 Native.SWP_NOACTIVATE | Native.SWP_NOSIZE);
         }
 
-        /// <summary>悬停在可合并目标上方时，缩小内容并亮起主题色光晕，提示松手即可吸入分组。</summary>
         public void SetMergeHover(bool active)
         {
             if (mergeHoverActive == active) return;

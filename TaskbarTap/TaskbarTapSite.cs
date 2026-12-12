@@ -27,6 +27,83 @@ namespace TileDesk.TaskbarTap
         private const string ReadyEventName = "Local\\TileDeskV5TaskbarTapReady";
         private const string TaskbarHitEventName = "Local\\TileDeskV5TaskbarTapHit";
         private const string StopEventName = "Local\\TileDeskV5TaskbarTapStop";
+        private const string RestoredEventName = "Local\\TileDeskV5TaskbarTapRestored";
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AccentPolicy
+        {
+            public int AccentState;
+            public uint AccentFlags;
+            public uint GradientColor;
+            public uint AnimationId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowCompositionAttributeData
+        {
+            public int Attribute;
+            public IntPtr Data;
+            public int SizeOfData;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, IntPtr title);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWindowExW(
+            uint exStyle, string className, string windowName, uint style,
+            int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+        private static extern IntPtr SetWindowLongPtr(IntPtr hwnd, int index, IntPtr newLong);
+
+        [DllImport("user32.dll", EntryPoint = "CallWindowProcW")]
+        private static extern IntPtr CallWindowProc(IntPtr prevProc, IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+        private static extern IntPtr SendMessageTimeout(
+            IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeoutMs, out IntPtr result);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeoutStr(
+            IntPtr hwnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeoutMs, out IntPtr result);
+
+        private delegate IntPtr WndProcDelegate(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        private sealed class UiThreadRestoreSlot
+        {
+            public uint ThreadId;
+            public IntPtr MessageHwnd;
+            public IntPtr OrigWndProc;
+            public WndProcDelegate WndProcRef;
+            public readonly HashSet<ulong> Handles = new HashSet<ulong>();
+        }
+
+        private const int WCA_ACCENT_POLICY = 19;
+        private const int GWLP_WNDPROC = -4;
+        private static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
+        private const uint WM_APP_RESTORE = 0x8000 + 0x41;
+        private const uint WM_SETTINGCHANGE = 0x001A;
+        private const uint WM_THEMECHANGED = 0x031A;
+        private const uint WM_DWMCOMPOSITIONCHANGED = 0x031E;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
 
         private static readonly string LogPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -40,27 +117,28 @@ namespace TileDesk.TaskbarTap
 
         private readonly Dictionary<ulong, ulong> parentMap = new Dictionary<ulong, ulong>();
         private readonly Dictionary<ulong, string> typeMap = new Dictionary<ulong, string>();
-        private readonly HashSet<ulong> hiddenHandles = new HashSet<ulong>();
+        private readonly Dictionary<uint, UiThreadRestoreSlot> uiThreadSlots = new Dictionary<uint, UiThreadRestoreSlot>();
+        private readonly Dictionary<ulong, uint> handleToTid = new Dictionary<ulong, uint>();
 
         private uint opacityPropIdx = uint.MaxValue;
-        private uint fillPropIdx = uint.MaxValue;
         private ulong zeroDoubleHandle;
-        private ulong transparentBrushHandle;
         private Thread watchThread;
+        private int detachStarted;
 
         void IObjectWithSite.SetSite(object pUnkSite)
         {
+            if (pUnkSite == null)
+            {
+                DetachAndRestore();
+                return;
+            }
+
             lock (sync)
             {
-                if (pUnkSite == null)
-                {
-                    DetachLocked();
-                    return;
-                }
-
                 try
                 {
                     shuttingDown = false;
+                    Interlocked.Exchange(ref detachStarted, 0);
                     siteObj = pUnkSite;
                     vts = (IVisualTreeService)pUnkSite;
 
@@ -135,7 +213,12 @@ namespace TileDesk.TaskbarTap
                     {
                         parentMap.Remove(element.Handle);
                         typeMap.Remove(element.Handle);
-                        hiddenHandles.Remove(element.Handle);
+                        if (handleToTid.TryGetValue(element.Handle, out uint oldTid))
+                        {
+                            handleToTid.Remove(element.Handle);
+                            if (uiThreadSlots.TryGetValue(oldTid, out var oldSlot))
+                                oldSlot.Handles.Remove(element.Handle);
+                        }
                     }
                     return;
                 }
@@ -190,12 +273,8 @@ namespace TileDesk.TaskbarTap
                 try
                 {
                     if (opacityPropIdx == uint.MaxValue) opacityPropIdx = FindPropertyIndexLocked(handle, "Opacity");
-                    if (fillPropIdx == uint.MaxValue) fillPropIdx = FindPropertyIndexLocked(handle, "Fill");
 
-                    ulong tb = GetTransparentBrushLocked();
-                    if (tb != 0 && fillPropIdx != uint.MaxValue)
-                        vts.SetProperty(handle, tb, fillPropIdx);
-
+                    // 铁律：绝不覆写 Fill 属性，完整保留 Win11 原生 AcrylicBrush；仅将 Opacity 置 0 实现零破坏全透明！
                     if (opacityPropIdx != uint.MaxValue)
                     {
                         if (zeroDoubleHandle == 0)
@@ -204,8 +283,14 @@ namespace TileDesk.TaskbarTap
                             vts.SetProperty(handle, zeroDoubleHandle, opacityPropIdx);
                     }
 
-                    hiddenHandles.Add(handle);
-                    Log($"已透明化任务栏节点: {elemName} (Handle=0x{handle:X})");
+                    uint tid = GetCurrentThreadId();
+                    UiThreadRestoreSlot slot = EnsureUiThreadSlotLocked(tid);
+                    if (slot != null)
+                    {
+                        slot.Handles.Add(handle);
+                        handleToTid[handle] = tid;
+                    }
+                    Log($"已透明化任务栏节点: {elemName} (Handle=0x{handle:X}, TID={tid})");
                     if (elemName == "BackgroundFill")
                         SignalEvent(TaskbarHitEventName);
                 }
@@ -216,29 +301,134 @@ namespace TileDesk.TaskbarTap
             }
         }
 
-        private ulong GetTransparentBrushLocked()
+        private UiThreadRestoreSlot EnsureUiThreadSlotLocked(uint tid)
         {
-            if (transparentBrushHandle != 0) return transparentBrushHandle;
+            if (uiThreadSlots.TryGetValue(tid, out var existing))
+                return existing;
+
             try
             {
-                IntPtr bt = Marshal.StringToBSTR("Windows.UI.Xaml.Media.SolidColorBrush");
-                try { transparentBrushHandle = vts.CreateInstance(new BSTR(bt), new BSTR((char*)null)); }
-                finally { Marshal.FreeBSTR(bt); }
-                if (transparentBrushHandle != 0)
+                IntPtr msgHwnd = CreateWindowExW(
+                    0, "STATIC", "TileDeskTapRestore", 0,
+                    0, 0, 0, 0, HWND_MESSAGE, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                if (msgHwnd == IntPtr.Zero) return null;
+
+                var slot = new UiThreadRestoreSlot { ThreadId = tid, MessageHwnd = msgHwnd };
+                slot.WndProcRef = (hwnd, msg, wParam, lParam) =>
                 {
-                    uint cIdx = FindPropertyIndexLocked(transparentBrushHandle, "Color");
-                    if (cIdx != uint.MaxValue)
+                    if (msg == WM_APP_RESTORE)
                     {
-                        ulong cVal = CreatePrimitiveLocked("Windows.UI.Color", "#00000000");
-                        if (cVal != 0) vts.SetProperty(transparentBrushHandle, cVal, cIdx);
+                        RestoreSlotOnUiThread(slot);
+                        return IntPtr.Zero;
+                    }
+                    return CallWindowProc(slot.OrigWndProc, hwnd, msg, wParam, lParam);
+                };
+                IntPtr procPtr = Marshal.GetFunctionPointerForDelegate(slot.WndProcRef);
+                slot.OrigWndProc = SetWindowLongPtr(msgHwnd, GWLP_WNDPROC, procPtr);
+                uiThreadSlots[tid] = slot;
+                return slot;
+            }
+            catch (Exception ex)
+            {
+                Log($"创建 UI 线程还原窗口失败 (TID={tid}): " + ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>严格在任务栏原生 XAML UI 线程（STA）中调用 ClearProperty 还原节点，绝不跨线程触碰 IVisualTreeService。</summary>
+        private void RestoreSlotOnUiThread(UiThreadRestoreSlot slot)
+        {
+            IVisualTreeService localVts;
+            ulong[] handles;
+            lock (sync)
+            {
+                localVts = vts;
+                handles = new ulong[slot.Handles.Count];
+                slot.Handles.CopyTo(handles);
+                slot.Handles.Clear();
+            }
+
+            int restored = 0;
+            if (localVts != null && handles.Length > 0)
+            {
+                for (int i = 0; i < handles.Length; i++)
+                {
+                    ulong h = handles[i];
+                    try
+                    {
+                        uint opIdx = FindPropertyIndexOnUiThread(localVts, h, "Opacity");
+                        if (opIdx != uint.MaxValue)
+                        {
+                            localVts.ClearProperty(h, opIdx);
+                            restored++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"UI 线程还原节点失败 (0x{h:X}): " + ex.Message);
                     }
                 }
             }
-            catch
+
+            try
             {
-                transparentBrushHandle = 0;
+                if (slot.MessageHwnd != IntPtr.Zero)
+                {
+                    if (slot.OrigWndProc != IntPtr.Zero)
+                        SetWindowLongPtr(slot.MessageHwnd, GWLP_WNDPROC, slot.OrigWndProc);
+                    DestroyWindow(slot.MessageHwnd);
+                    slot.MessageHwnd = IntPtr.Zero;
+                }
             }
-            return transparentBrushHandle;
+            catch { }
+
+            Log($"UI 线程 (TID={slot.ThreadId}) 已安全还原 {restored}/{handles.Length} 个任务栏视觉节点");
+        }
+
+        private static uint FindPropertyIndexOnUiThread(IVisualTreeService service, ulong handle, string targetName)
+        {
+            PropertyChainSource* sources = null;
+            PropertyChainValue* values = null;
+            uint srcCount = 0, valCount = 0;
+            try
+            {
+                service.GetPropertyValuesChain(handle, out srcCount, &sources, out valCount, &values);
+                for (uint i = 0; i < valCount; i++)
+                {
+                    string propName = values[i].PropertyName.ToString();
+                    if (string.Equals(propName, targetName, StringComparison.Ordinal))
+                        return values[i].Index;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (sources != null)
+                {
+                    for (uint i = 0; i < srcCount; i++)
+                    {
+                        FreeBstr(sources[i].Name);
+                        FreeBstr(sources[i].TargetType);
+                        FreeBstr(sources[i].SrcInfo.FileName);
+                        FreeBstr(sources[i].SrcInfo.Hash);
+                    }
+                    PInvoke.CoTaskMemFree(sources);
+                }
+                if (values != null)
+                {
+                    for (uint i = 0; i < valCount; i++)
+                    {
+                        FreeBstr(values[i].Type);
+                        FreeBstr(values[i].DeclaringType);
+                        FreeBstr(values[i].ValueType);
+                        FreeBstr(values[i].ItemType);
+                        FreeBstr(values[i].Value);
+                        FreeBstr(values[i].PropertyName);
+                    }
+                    PInvoke.CoTaskMemFree(values);
+                }
+            }
+            return uint.MaxValue;
         }
 
         private ulong CreatePrimitiveLocked(string typeName, string val)
@@ -326,26 +516,114 @@ namespace TileDesk.TaskbarTap
             finally
             {
                 stopEvt?.Dispose();
-                lock (sync) { DetachLocked(); }
+                DetachAndRestore();
             }
         }
 
-        private void DetachLocked()
+        private void DetachAndRestore()
         {
-            if (shuttingDown && !advised && vts == null) return;
-            shuttingDown = true;
+            if (Interlocked.Exchange(ref detachStarted, 1) != 0) return;
 
-            if (vts != null && advised)
+            UiThreadRestoreSlot[] slots;
+            lock (sync)
             {
-                try { vts.UnadviseVisualTreeChange(this); } catch { }
-                advised = false;
+                shuttingDown = true;
+                slots = new UiThreadRestoreSlot[uiThreadSlots.Count];
+                uiThreadSlots.Values.CopyTo(slots, 0);
+                uiThreadSlots.Clear();
+                handleToTid.Clear();
             }
-            hiddenHandles.Clear();
-            parentMap.Clear();
-            typeMap.Clear();
-            vts = null;
-            siteObj = null;
-            Log("TAP 已安全解绑");
+
+            // 1) 将 ClearProperty 精准投递到各自所属的 Explorer 原生 XAML UI 线程同步执行（此时仍保持 advised，句柄有效且 0 跨线程崩溃）
+            uint curTid = GetCurrentThreadId();
+            for (int i = 0; i < slots.Length; i++)
+            {
+                var slot = slots[i];
+                try
+                {
+                    if (slot.ThreadId == curTid)
+                    {
+                        RestoreSlotOnUiThread(slot);
+                    }
+                    else if (slot.MessageHwnd != IntPtr.Zero)
+                    {
+                        SendMessageTimeout(slot.MessageHwnd, WM_APP_RESTORE, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 1500, out _);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log($"派发 UI 线程还原消息异常 (TID={slot.ThreadId}): " + ex.Message);
+                }
+            }
+
+            // 2) 全部 UI 节点还原完毕后，再安全解绑视觉树订阅
+            IVisualTreeService localVts;
+            bool localAdvised;
+            lock (sync)
+            {
+                localVts = vts;
+                localAdvised = advised;
+                advised = false;
+                parentMap.Clear();
+                typeMap.Clear();
+                vts = null;
+                siteObj = null;
+            }
+
+            if (localVts != null && localAdvised)
+            {
+                try { localVts.UnadviseVisualTreeChange(this); } catch { }
+            }
+
+            // 3) 无论正常退出还是进程被强杀，都在 explorer.exe 内顺带撤销 DWM 透明 Accent 并触发帧重绘
+            RestoreAllTaskbarsDwmAccent();
+            SignalEvent(RestoredEventName);
+            Log("TAP 已安全解绑并完成任务栏恢复");
+        }
+
+        private static void RestoreAllTaskbarsDwmAccent()
+        {
+            try
+            {
+                var policy = new AccentPolicy { AccentState = 0, AccentFlags = 0, GradientColor = 0, AnimationId = 0 };
+                int sz = Marshal.SizeOf(typeof(AccentPolicy));
+                IntPtr ptr = Marshal.AllocHGlobal(sz);
+                try
+                {
+                    Marshal.StructureToPtr(policy, ptr, false);
+                    var data = new WindowCompositionAttributeData
+                    {
+                        Attribute = WCA_ACCENT_POLICY,
+                        Data = ptr,
+                        SizeOfData = sz
+                    };
+
+                    IntPtr primary = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", IntPtr.Zero);
+                    if (primary != IntPtr.Zero)
+                        RestoreSingleTaskbarWindow(primary, ref data);
+
+                    IntPtr sec = IntPtr.Zero;
+                    for (int i = 0; i < 16; i++)
+                    {
+                        sec = FindWindowExW(IntPtr.Zero, sec, "Shell_SecondaryTrayWnd", IntPtr.Zero);
+                        if (sec == IntPtr.Zero) break;
+                        RestoreSingleTaskbarWindow(sec, ref data);
+                    }
+                }
+                finally { Marshal.FreeHGlobal(ptr); }
+            }
+            catch { }
+        }
+
+        private static void RestoreSingleTaskbarWindow(IntPtr hwnd, ref WindowCompositionAttributeData accentDisabledData)
+        {
+            SetWindowCompositionAttribute(hwnd, ref accentDisabledData);
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            // 触发 Win11 Explorer 任务栏重新初始化系统原生亚克力画刷与 DWM 合成状态，避免停留于黑底
+            SendMessageTimeout(hwnd, WM_DWMCOMPOSITIONCHANGED, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 500, out _);
+            SendMessageTimeout(hwnd, WM_THEMECHANGED, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 500, out _);
+            SendMessageTimeoutStr(hwnd, WM_SETTINGCHANGE, IntPtr.Zero, "ImmersiveColorSet", SMTO_ABORTIFHUNG, 500, out _);
         }
 
         private static void SignalEvent(string name)

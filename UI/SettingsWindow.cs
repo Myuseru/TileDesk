@@ -21,15 +21,21 @@ namespace TileDesk
     {
         private readonly Config cfg;
         private readonly Action<bool, bool> onApply; // (rebuildWallpaperBlur, reloadDesktopItems)
+        private readonly Action onRequestAppExit;
+        private readonly Action<bool> onOpenAiChat; // param: openProfilesManager
+        private readonly Action onPreviewChibi;
         private readonly AcrylicBackdropHandle backdrop;
         private readonly StackPanel pageHost;
         private readonly NavigationView nav;
         private string currentTag = "wall";
 
-        public SettingsWindow(Config config, Action<bool, bool> onApplyCallback)
+        public SettingsWindow(Config config, Action<bool, bool> onApplyCallback, Action requestAppExit = null, string initialTag = "wall", Action<bool> openAiChat = null, Action previewChibi = null)
         {
             cfg = config;
             onApply = onApplyCallback;
+            onRequestAppExit = requestAppExit;
+            onOpenAiChat = openAiChat;
+            onPreviewChibi = previewChibi;
             Title = $"TileDesk v{AppVersion.Text} 设置中心";
 
             backdrop = AcrylicBackdropHandle.Attach(
@@ -77,6 +83,7 @@ namespace TileDesk
             nav.MenuItems.Add(MakeNavItem("clock", "时钟与天气", "\uE823"));
             nav.MenuItems.Add(MakeNavItem("player", "迷你播放器", "\uE8D6"));
             nav.MenuItems.Add(MakeNavItem("spectrum", "音频频谱", "\uE9D9"));
+            nav.MenuItems.Add(MakeNavItem("ai", "AI 助手", "\uE99A"));
             nav.MenuItems.Add(MakeNavItem("system", "系统与维护", "\uE713"));
 
             nav.SelectionChanged += (s, e) =>
@@ -100,8 +107,21 @@ namespace TileDesk
             ExtendsContentIntoTitleBar = true;
             Native.SetImmersiveDarkMode(hwnd, true);
 
-            nav.SelectedItem = nav.MenuItems[0];
-            ShowPage("wall");
+            SelectPage(string.IsNullOrWhiteSpace(initialTag) ? "wall" : initialTag);
+        }
+
+        public void SelectPage(string tag)
+        {
+            foreach (object obj in nav.MenuItems)
+            {
+                if (obj is NavigationViewItem item && string.Equals(item.Tag as string, tag, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (ReferenceEquals(nav.SelectedItem, item)) ShowPage(tag);
+                    else nav.SelectedItem = item;
+                    return;
+                }
+            }
+            if (nav.MenuItems.Count > 0) nav.SelectedItem = nav.MenuItems[0];
         }
 
         private static NavigationViewItem MakeNavItem(string tag, string label, string glyph) =>
@@ -119,7 +139,10 @@ namespace TileDesk
                     AddSlider("卡片宽度（高度自动保持 2:3）", cfg.cardWidth, 70, 260, 1, "px", v => { cfg.cardWidth = (int)Math.Round(v); cfg.cardHeight = (int)Math.Round(cfg.cardWidth * 1.495); Apply(false, false); });
                     AddSlider("卡片间距", cfg.gap, 0, 48, 1, "px", v => { cfg.gap = (int)Math.Round(v); Apply(false, false); });
                     AddSlider("墙面边距", cfg.padding, 0, 96, 2, "px", v => { cfg.padding = (int)Math.Round(v); Apply(false, false); });
-                    AddSlider("卡片圆角", cfg.cornerRadius, 0, 32, 1, "px", v => { cfg.cornerRadius = (int)Math.Round(v); Apply(false, false); });
+                    string cornerLabel = DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode)
+                        ? "封面卡片圆角（性能模式无封面卡圆角请在「外观与材质」调节）"
+                        : "卡片圆角";
+                    AddSlider(cornerLabel, cfg.cornerRadius, 0, 32, 1, "px", v => { cfg.cornerRadius = (int)Math.Round(v); Apply(false, false); });
 
                     AddSection("排列与排序");
                     AddToggle("自动排列卡片", "关闭时支持自由拖拽到任意网格坐标并记忆落位", cfg.autoArrange, v => { cfg.autoArrange = v; Apply(false, false); });
@@ -138,18 +161,61 @@ namespace TileDesk
 
                 case "material":
                     AddTitle("外观与材质");
-                    AddSection("主题强调色");
+                    AddSection("主题强调色与封面");
                     AddAccentColorPalette();
-
-                    AddSection("卡片透明度");
-                    AddSlider("卡片整体不透明度", cfg.cardOpacity * 100, 10, 100, 1, "%", v => { cfg.cardOpacity = v / 100.0; Apply(false, false); });
                     AddSlider("封面图不透明度（悬停自动变 100% 实色）", cfg.coverOpacity * 100, 15, 100, 1, "%", v => { cfg.coverOpacity = v / 100.0; Apply(false, false); });
 
-                    AddSection("亚克力磨砂");
-                    AddSlider("亚克力着色浓度", cfg.acrylicTintOpacity * 100, 0, 95, 1, "%", v => { cfg.acrylicTintOpacity = v / 100.0; Apply(false, false); });
-                    AddSlider("玻璃着色明度（低=炭黑，高=霜白）", cfg.acrylicBrightness * 100, 2, 98, 1, "%", v => { cfg.acrylicBrightness = v / 100.0; Apply(false, false); });
-                    AddSlider("壁纸模糊半径", cfg.acrylicBlur, 0, 64, 1, "px", v => { cfg.acrylicBlur = (int)Math.Round(v); Apply(true, false); });
-                    AddSlider("壁纸色彩饱和度", cfg.acrylicSaturation * 100, 50, 220, 5, "%", v => { cfg.acrylicSaturation = v / 100.0; Apply(true, false); });
+                    bool isPerf = DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode);
+                    AddSection("亚克力渲染模式");
+                    AddComboBox("卡片与分组底板模式",
+                        new[]
+                        {
+                            ("Acrylic", "经典亚克力（默认 · 绘制壁纸，画质与大圆角最佳）"),
+                            ("AcrylicPerformance", "亚克力性能模式（GPU 实时直透，省内存且支持动态壁纸）")
+                        },
+                        isPerf ? "AcrylicPerformance" : "Acrylic",
+                        v =>
+                        {
+                            cfg.wallBackdropMode = v;
+                            Apply(true, false);
+                            // 立即刷新当前页，只展示所选模式专属且真正生效的调节滑块
+                            ShowPage("material");
+                        });
+
+                    if (!isPerf)
+                    {
+                        AddSection("经典亚克力参数（绘制壁纸 · 独立保存）");
+                        AddSlider("卡片整体不透明度", cfg.cardOpacity * 100, 10, 100, 1, "%", v => { cfg.cardOpacity = v / 100.0; Apply(false, false); });
+                        AddSlider("壁纸模糊半径（0 = 清晰透明）", cfg.acrylicBlur, 0, 64, 1, "px", v => { cfg.acrylicBlur = (int)Math.Round(v); Apply(true, false); });
+                        AddSlider("壁纸色彩饱和度", cfg.acrylicSaturation * 100, 50, 220, 5, "%", v => { cfg.acrylicSaturation = v / 100.0; Apply(true, false); });
+                        AddSlider("亚克力着色浓度", cfg.acrylicTintOpacity * 100, 0, 95, 1, "%", v => { cfg.acrylicTintOpacity = v / 100.0; Apply(false, false); });
+                        AddSlider("玻璃着色明度（低=炭黑，高=霜白）", cfg.acrylicBrightness * 100, 2, 98, 1, "%", v => { cfg.acrylicBrightness = v / 100.0; Apply(false, false); });
+                    }
+                    else
+                    {
+                        AddSection("亚克力性能模式参数（Win11 原生引擎 · 仅保留真实生效项）");
+                        AddSlider("压光与通透度（0% 最通透，60%~80% 接近设置页，越高越深沉）", cfg.perfAcrylicLuminosity * 100, 0, 95, 1, "%", v => { cfg.perfAcrylicLuminosity = v / 100.0; Apply(false, false); });
+                        AddSlider("玻璃底色明度（低=炭黑暗玻璃，高=霜白浅玻璃）", cfg.perfAcrylicBrightness * 100, 2, 98, 1, "%", v => { cfg.perfAcrylicBrightness = v / 100.0; Apply(false, false); });
+                        string curPerfCorner = ((int)DwmBackdropTilePool.NormalizePerfCornerDip(cfg.perfCornerRadius)).ToString();
+                        AddComboBox("无封面卡片与分组圆角（Win11 DWM 硬件三档）",
+                            new[]
+                            {
+                                ("8", "标准圆角（8px，默认）"),
+                                ("4", "微圆角（4px）"),
+                                ("0", "直角（0px）")
+                            },
+                            curPerfCorner,
+                            v => { cfg.perfCornerRadius = int.TryParse(v, out int r) ? r : 8; Apply(false, false); });
+                        var perfNote = MakeSettingCard();
+                        perfNote.Child = new TextBlock
+                        {
+                            Text = "说明：性能模式使用 Win11 原生 DesktopAcrylicController（0 壁纸绘制、支持动态壁纸），模糊半径由系统 DWM 固定，拉动「压光与通透度」与「玻璃底色明度」即可实时调节深浅与通透感；如需自定义模糊半径或大圆角，请切换为「经典亚克力」。",
+                            FontSize = 12,
+                            TextWrapping = TextWrapping.Wrap,
+                            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(175, 215, 222, 234))
+                        };
+                        pageHost.Children.Add(perfNote);
+                    }
                     break;
 
                 case "taskbar":
@@ -224,6 +290,59 @@ namespace TileDesk
                     AddSlider("垂直位置偏移（Y 轴，正值上移，自动不超屏）", cfg.spectrumOffsetY, -80, 800, 4, "px", v => { cfg.spectrumOffsetY = (int)Math.Round(v); Apply(false, false); });
                     break;
 
+                case "ai":
+                    AddTitle("本地 AI 助手");
+                    AddSection("边缘拉出入口");
+                    AddToggle("启用屏幕边缘拉出 AI 会话", "鼠标靠近触发边缘渐显半透明辅助线，按住往屏幕中心一拉即弹出亚克力聊天窗", cfg.enableAiAssistant, v => { cfg.enableAiAssistant = v; Apply(false, false); });
+                    AddComboBox("辅助线边缘位置",
+                        new[]
+                        {
+                            ("Auto", "自动（任务栏对向边缘，默认）"),
+                            ("Bottom", "屏幕底部边缘"),
+                            ("Top", "屏幕顶部边缘"),
+                            ("Left", "屏幕左侧边缘"),
+                            ("Right", "屏幕右侧边缘")
+                        },
+                        cfg.aiTriggerEdge ?? "Auto",
+                        v => { cfg.aiTriggerEdge = v; Apply(false, false); });
+                    AddComboBox("Chibi 探头方向",
+                        new[]
+                        {
+                            ("FollowTrigger", "跟随辅助线位置（默认）"),
+                            ("Auto", "自动（任务栏对向边缘）"),
+                            ("Bottom", "屏幕底部向上探头"),
+                            ("Top", "屏幕顶部倒挂向下探头"),
+                            ("Left", "屏幕左侧斜向上探头"),
+                            ("Right", "屏幕右侧斜向上探头")
+                        },
+                        cfg.aiChibiEdge ?? "FollowTrigger",
+                        v => { cfg.aiChibiEdge = v; Apply(false, false); });
+                    AddToggle("默认图钉常驻窗口", "开启时聊天窗常驻不因失焦关闭；关闭时点击外部或拖到屏幕任意边缘松手自动收起", cfg.aiWindowPinned, v => { cfg.aiWindowPinned = v; cfg.Save(); });
+
+                    AddSection("接口与会话");
+                    var aiBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 4, 0, 0) };
+                    var openChatBtn = new Button { Content = "打开 AI 会话窗口" };
+                    openChatBtn.Click += (s, e) => onOpenAiChat?.Invoke(false);
+                    var openProfilesBtn = new Button { Content = "管理 API 接口方案" };
+                    openProfilesBtn.Click += (s, e) => onOpenAiChat?.Invoke(true);
+                    var previewChibiBtn = new Button { Content = "预览 Chibi 探头提醒" };
+                    previewChibiBtn.Click += (s, e) => onPreviewChibi?.Invoke();
+                    aiBtnRow.Children.Add(openChatBtn);
+                    aiBtnRow.Children.Add(openProfilesBtn);
+                    aiBtnRow.Children.Add(previewChibiBtn);
+                    pageHost.Children.Add(aiBtnRow);
+
+                    var aiNoteCard = MakeSettingCard();
+                    aiNoteCard.Child = new TextBlock
+                    {
+                        Text = $"隐私与存储说明：所有 API 密钥仅通过 Windows DPAPI 绑定当前本机用户加密保存在 {AiDataStore.ProfilesPath}，会话历史与图片附件仅存本机，绝不上传至任何第三方服务器。",
+                        FontSize = 12,
+                        TextWrapping = TextWrapping.Wrap,
+                        Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(175, 215, 222, 234))
+                    };
+                    pageHost.Children.Add(aiNoteCard);
+                    break;
+
                 case "system":
                     AddTitle("系统与维护");
                     AddSection("Windows 桌面集成");
@@ -233,6 +352,11 @@ namespace TileDesk
                     AddSection("同步与封面");
                     AddToggle("自动监听桌面文件与文件夹变更", "在资源管理器增删文件/文件夹时实时同步", cfg.watchDesktop, v => { cfg.watchDesktop = v; Apply(false, false); });
                     AddToggle("自动下载 Steam 游戏竖版海报", "识别桌面 Steam 快捷方式并缓存官方竖版封面", cfg.downloadSteamArt, v => { cfg.downloadSteamArt = v; Apply(false, v); });
+
+                    AddSection("软件更新（GitHub）");
+                    AddToggle("启动时自动检查更新", "启动后静默查询 GitHub Releases 是否有新版本", cfg.checkUpdatesOnStart, v => { cfg.checkUpdatesOnStart = v; cfg.Save(); });
+                    AddToggle("发现新版本时自动更新", "开启后启动检测到新版本会自动下载单文件 EXE 并重启替换", cfg.autoUpdate, v => { cfg.autoUpdate = v; cfg.Save(); });
+                    AddUpdateCard();
 
                     AddSection("诊断与快捷维护");
                     AddToggle("写入详细运行日志", "排查问题时输出详细状态到 tiledesk-v5.log", cfg.verboseLog, v => { cfg.verboseLog = v; Config.Verbose = v; cfg.Save(); });
@@ -300,6 +424,123 @@ namespace TileDesk
                 Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(205, 160, 200, 255)),
                 Margin = new Thickness(2, pageHost.Children.Count > 1 ? 10 : 2, 0, 0)
             });
+        }
+
+        private void AddUpdateCard()
+        {
+            var card = MakeSettingCard();
+            var sp = new StackPanel { Spacing = 8 };
+
+            var statusText = new TextBlock
+            {
+                FontSize = 13,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(225, 232, 238, 248))
+            };
+            var progressBar = new ProgressBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Visibility = Visibility.Collapsed
+            };
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var checkBtn = new Button { Content = "检查更新" };
+            var updateBtn = new Button { Content = "立即更新", Visibility = Visibility.Collapsed };
+            var releaseBtn = new Button { Content = "打开发布页" };
+
+            UpdateCheckResult latest = UpdateService.LastResult;
+
+            void RenderStatus(UpdateCheckResult r, string customMsg = null)
+            {
+                if (!string.IsNullOrEmpty(customMsg))
+                {
+                    statusText.Text = customMsg;
+                    return;
+                }
+                if (r == null)
+                {
+                    statusText.Text = $"当前版本：v{AppVersion.Text}（点击「检查更新」获取 GitHub 最新版本）";
+                    updateBtn.Visibility = Visibility.Collapsed;
+                }
+                else if (!r.Success)
+                {
+                    statusText.Text = $"当前版本：v{AppVersion.Text} · 检查失败：{r.ErrorMessage}";
+                    updateBtn.Visibility = Visibility.Collapsed;
+                }
+                else if (r.HasUpdate)
+                {
+                    string sizeText = r.ExpectedSize > 0 ? $"（{r.ExpectedSize / 1048576.0:F1} MB）" : "";
+                    statusText.Text = $"发现新版本 v{r.LatestVersion}{sizeText}！当前为 v{AppVersion.Text}";
+                    updateBtn.Content = $"立即更新到 v{r.LatestVersion}";
+                    updateBtn.Visibility = string.IsNullOrEmpty(r.DownloadUrl) ? Visibility.Collapsed : Visibility.Visible;
+                }
+                else
+                {
+                    statusText.Text = $"当前已是最新版本 v{AppVersion.Text}";
+                    updateBtn.Visibility = Visibility.Collapsed;
+                }
+            }
+
+            RenderStatus(latest);
+
+            checkBtn.Click += async (s, e) =>
+            {
+                if (UpdateService.IsUpdating) return;
+                checkBtn.IsEnabled = false;
+                updateBtn.IsEnabled = false;
+                RenderStatus(null, "正在连接 GitHub 检查最新版本…");
+                latest = await UpdateService.CheckForUpdateAsync();
+                RenderStatus(latest);
+                checkBtn.IsEnabled = true;
+                updateBtn.IsEnabled = true;
+            };
+
+            updateBtn.Click += async (s, e) =>
+            {
+                if (latest == null || !latest.HasUpdate || UpdateService.IsUpdating) return;
+                checkBtn.IsEnabled = false;
+                updateBtn.IsEnabled = false;
+                progressBar.Visibility = Visibility.Visible;
+                progressBar.Value = 0;
+
+                var (ok, err) = await UpdateService.DownloadAndApplyUpdateAsync(
+                    latest,
+                    (ratio, msg) => DispatcherQueue.TryEnqueue(() =>
+                    {
+                        progressBar.Value = ratio * 100.0;
+                        statusText.Text = msg;
+                    }),
+                    () => DispatcherQueue.TryEnqueue(() =>
+                    {
+                        try { Close(); } catch { }
+                        onRequestAppExit?.Invoke();
+                    }));
+
+                if (!ok)
+                {
+                    progressBar.Visibility = Visibility.Collapsed;
+                    statusText.Text = $"更新失败：{err}";
+                    checkBtn.IsEnabled = true;
+                    updateBtn.IsEnabled = true;
+                }
+            };
+
+            releaseBtn.Click += (s, e) =>
+            {
+                string url = !string.IsNullOrEmpty(latest?.ReleaseUrl) ? latest.ReleaseUrl : UpdateService.ReleasesPageUrl;
+                Native.OpenFileOrFolder(url);
+            };
+
+            row.Children.Add(checkBtn);
+            row.Children.Add(updateBtn);
+            row.Children.Add(releaseBtn);
+            sp.Children.Add(statusText);
+            sp.Children.Add(progressBar);
+            sp.Children.Add(row);
+            card.Child = sp;
+            pageHost.Children.Add(card);
         }
 
         private void AddAccentColorPalette()

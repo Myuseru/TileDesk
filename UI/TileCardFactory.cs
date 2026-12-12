@@ -38,59 +38,74 @@ namespace TileDesk
             if (members.Count == 0) return grid;
 
             int total = members.Count;
-            int show = Math.Min(6, total);
-            int overflow = total > 6 ? (total - 5) : 0;
+            bool hasOverflow = total > 6;
+            int fullCount = hasOverflow ? 5 : total;
 
-            for (int i = 0; i < show; i++)
+            for (int i = 0; i < fullCount; i++)
             {
-                TileEntry m = members[i];
-                var cell = new Grid
-                {
-                    CornerRadius = new CornerRadius(5)
-                };
-
-                if (m.ArtSource != null)
-                {
-                    cell.Children.Add(new Image
-                    {
-                        Source = m.ArtSource,
-                        Stretch = Stretch.UniformToFill
-                    });
-                    cell.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 255, 255, 255));
-                    cell.BorderThickness = new Thickness(0.8);
-                }
-                else if (m.IconSource != null)
-                {
-                    cell.Children.Add(new Image
-                    {
-                        Source = m.IconSource,
-                        Stretch = Stretch.Uniform,
-                        Margin = new Thickness(4)
-                    });
-                }
-
-                if (i == 5 && overflow > 0)
-                {
-                    cell.Children.Add(new Border
-                    {
-                        Background = new SolidColorBrush(Windows.UI.Color.FromArgb(160, 20, 22, 30)),
-                        Child = new TextBlock
-                        {
-                            Text = "+" + overflow,
-                            FontSize = 14,
-                            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(245, 255, 255, 255)),
-                            HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center
-                        }
-                    });
-                }
-
+                var cell = BuildMiniCell(members[i], iconMargin: 4, cornerRadius: 5);
                 Grid.SetColumn(cell, i % 2);
                 Grid.SetRow(cell, i / 2);
                 grid.Children.Add(cell);
             }
+
+            // 超过 6 项时对齐 Win11 开始菜单 / iOS 文件夹折叠逻辑：第 6 格变为透明无框 2×2 迷你子网格展示后续最多 4 个图标
+            if (hasOverflow)
+            {
+                var subGrid = new Grid
+                {
+                    Margin = new Thickness(3.5),
+                    ColumnSpacing = 2.5,
+                    RowSpacing = 2.5
+                };
+                subGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                subGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                subGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+                subGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+                int subCount = Math.Min(4, total - 5);
+                for (int s = 0; s < subCount; s++)
+                {
+                    var miniCell = BuildMiniCell(members[5 + s], iconMargin: 0.5, cornerRadius: 3);
+                    Grid.SetColumn(miniCell, s % 2);
+                    Grid.SetRow(miniCell, s / 2);
+                    subGrid.Children.Add(miniCell);
+                }
+
+                Grid.SetColumn(subGrid, 1);
+                Grid.SetRow(subGrid, 2);
+                grid.Children.Add(subGrid);
+            }
             return grid;
+        }
+
+        private static Grid BuildMiniCell(TileEntry m, double iconMargin, double cornerRadius)
+        {
+            var cell = new Grid
+            {
+                CornerRadius = new CornerRadius(cornerRadius)
+            };
+
+            if (m.ArtSource != null)
+            {
+                cell.Children.Add(new Image
+                {
+                    Source = m.ArtSource,
+                    Stretch = Stretch.UniformToFill
+                });
+                cell.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 255, 255, 255));
+                cell.BorderThickness = new Thickness(0.8);
+            }
+            else if (m.IconSource != null)
+            {
+                cell.Children.Add(new Image
+                {
+                    Source = m.IconSource,
+                    Stretch = Stretch.Uniform,
+                    Margin = new Thickness(iconMargin)
+                });
+            }
+            return cell;
         }
 
         /// <summary>在显卡独立合成线程启动硬件级物理弹簧缩放与位移（120Hz+，零 CPU 帧循环）。</summary>
