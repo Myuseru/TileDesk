@@ -1211,6 +1211,9 @@ namespace TileDesk
             g.Restore(st);
         }
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, Font> ZFontCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<int, Font>();
+
         private static void DrawFloatingZ(Graphics g, string ch, float bx, float by, float fontSize, float t, float delay)
         {
             float p = ((t + delay) % 2.6f) / 2.6f;
@@ -1219,7 +1222,8 @@ namespace TileDesk
             if (a <= 2) return;
             float x = bx + 8f * p;
             float y = by + 4f - 18f * p;
-            using var f = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+            int key = Math.Clamp((int)Math.Round(fontSize * 2f), 8, 96);
+            Font f = ZFontCache.GetOrAdd(key, k => new Font("Segoe UI", k * 0.5f, FontStyle.Bold, GraphicsUnit.Pixel));
             using var br = new SolidBrush(Color.FromArgb(a, 220, 227, 250));
             g.DrawString(ch, f, br, x, y - fontSize);
         }

@@ -64,6 +64,13 @@ namespace TileDesk
         private AiEdgeTriggerOverlay aiEdgeTrigger;
         private AiChibiNotifierOverlay aiChibiNotifier;
         private AiChatWindow aiChatWindow;
+        private enum GamepadZone { None, Wall, BottomDock }
+        private GamepadNavService gamepadNav;
+        private GamepadHintHud gamepadHud;
+        private GamepadZone gamepadZone = GamepadZone.None;
+        private int gamepadFocusIdx = -1;
+        private int gamepadDockCode = -1; // 稳定槽位码：0=上一曲, 1=播放/暂停, 2=下一曲, 3=回收站, 4=控制中心
+        private readonly System.Text.StringBuilder gamepadFgClsBuf = new System.Text.StringBuilder(64);
         private DwmBackdropTilePool backdropPool;
         private long maskAnimUntilMs;
         private bool maskAnimSubscribed;
@@ -79,6 +86,7 @@ namespace TileDesk
         private bool taskbarFocusSurfaceReady;
         private double groupFocusAlpha;
         private bool sysEventsHooked;
+        private bool isWallClosing;
 
         // 拖拽与合并状态机
         private bool dragging;
@@ -262,9 +270,29 @@ namespace TileDesk
             dragDwellTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
             dragDwellTimer.Tick += OnDragDwellTick;
 
+            gamepadHud = new GamepadHintHud();
+            gamepadNav = new GamepadNavService
+            {
+                CanAcceptInput = CanAcceptGamepadInput,
+                TryHandleTaskbarAssist = TryHandleNativeTaskbarAssist,
+                OnNavigate = OnGamepadNavigate,
+                OnConfirm = OnGamepadConfirm,
+                OnCancel = OnGamepadCancel,
+                OnContextMenu = OnGamepadContextMenu,
+                OnOpenSettings = OnGamepadOpenSettings,
+                OnStartMenu = OnGamepadStartMenu,
+                OnViewButton = OnGamepadViewButton,
+                OnPage = OnGamepadPage,
+                OnScroll = OnGamepadScroll
+            };
+            gamepadNav.SetEnabled(cfg.enableGamepadNav);
+
             Closed += (s, e) =>
             {
+                isWallClosing = true;
                 StopMaskAnimLoop();
+                gamepadNav?.Dispose();
+                gamepadHud?.Dispose();
                 backdropPool?.Dispose();
                 hitTestTimer?.Stop();
                 dragDwellTimer?.Stop();
@@ -280,6 +308,8 @@ namespace TileDesk
                 aiChibiNotifier?.Dispose();
                 trayIcon?.Dispose();
                 AcrylicMenuWindow.CloseActive();
+                SvgIconPickerWindow.CloseActive();
+                InputDialogWindow.CloseActive();
                 try { groupOverlay?.Close(immediate: true); } catch { }
                 try { taskbarFocusOverlay?.Dispose(); } catch { }
                 try { aiChatWindow?.ForceClose(); } catch { }
@@ -426,14 +456,17 @@ namespace TileDesk
             {
                 return IntPtr.Zero;
             }
-            else if ((msg == Native.WM_DISPLAYCHANGE || msg == Native.WM_SETTINGCHANGE) && !windowed)
+            else if ((msg == Native.WM_DISPLAYCHANGE || msg == Native.WM_SETTINGCHANGE || msg == 0x02E0 /* WM_DPICHANGED */) && !windowed)
             {
-                if (msg == Native.WM_DISPLAYCHANGE || wParam.ToInt32() == 0x0014)
+                long sp = wParam.ToInt64();
+                // 响应显示器变化、DPI 变化、换壁纸(0x0014)以及任务栏工作区变更(SPI_SETWORKAREA=0x002F)
+                if (msg != Native.WM_SETTINGCHANGE || sp == 0x0014 || sp == 0x002F)
                 {
+                    bool needBlur = msg != Native.WM_SETTINGCHANGE || sp == 0x0014;
                     DispatcherQueue.TryEnqueue(() =>
                     {
                         SyncWindowToWorkingArea();
-                        wallpaperService.TriggerBuild(cfg);
+                        if (needBlur) wallpaperService.TriggerBuild(cfg);
                         LayoutCards(animate: false);
                         PlaceAboveDesktop();
                     });
@@ -560,16 +593,8 @@ namespace TileDesk
                     pxW, pxH, radDip));
             }
 
-            if (hasPopupMask)
-            {
-                maskRectBuf.Add(new BackdropTileRect(
-                    winRc.Left + (int)Math.Round(gx * sc),
-                    winRc.Top + (int)Math.Round(gy * sc),
-                    Math.Max(16, (int)Math.Round(gw * sc)),
-                    Math.Max(16, (int)Math.Round(gh * sc)),
-                    (int)Math.Round(grad)));
-            }
-
+            // 注意：绝不把分组弹窗塞入 DwmBackdropTilePool，防止弹窗 BackdropHostWindow 与底层卡片 BackdropHostWindow
+            // Z 序重叠引发 Win11 DWM DesktopAcrylic 将重叠卡片区域渲染成黑块！分组弹窗已自带一次性局部磨砂玻璃层。
             backdropPool.SyncRects(hwnd, maskRectBuf);
         }
 
@@ -920,7 +945,10 @@ namespace TileDesk
             if (windowed) return;
             DrawingRect wa = Native.PrimaryWorkingArea();
             double sc = Native.GetWindowScale(hwnd);
-            if (Math.Abs(winLeftDip - wa.Left / sc) > 1 || Math.Abs(winTopDip - wa.Top / sc) > 1)
+            bool rectDrifted = Native.GetWindowRect(hwnd, out RECT curRc) &&
+                (Math.Abs(curRc.Left - wa.Left) > 2 || Math.Abs(curRc.Top - wa.Top) > 2 ||
+                 Math.Abs((curRc.Right - curRc.Left) - wa.Width) > 2 || Math.Abs((curRc.Bottom - curRc.Top) - wa.Height) > 2);
+            if (rectDrifted || Math.Abs(winLeftDip - wa.Left / sc) > 1 || Math.Abs(winTopDip - wa.Top / sc) > 1)
             {
                 SyncWindowToWorkingArea();
                 wallpaperService.TriggerBuild(cfg);
@@ -930,12 +958,33 @@ namespace TileDesk
             IntPtr[] shells = Native.FindDesktopShellWindows();
             if (shells.Length == 0) return;
             int foundBelow = 0;
+            uint ownPid = (uint)Environment.ProcessId;
+            bool floatingAboveNormalApp = false;
             IntPtr h = Native.GetWindow(hwnd, Native.GW_HWNDNEXT);
             for (int i = 0; i < 500 && h != IntPtr.Zero; i++)
             {
+                bool isShell = false;
                 for (int k = 0; k < shells.Length; k++)
-                    if (h == shells[k]) { foundBelow++; break; }
-                if (foundBelow >= shells.Length) return;
+                    if (h == shells[k]) { foundBelow++; isShell = true; break; }
+                if (!isShell && foundBelow == 0 && Native.IsWindowVisible(h))
+                {
+                    Native.GetWindowThreadProcessId(h, out uint pid);
+                    if (pid != ownPid)
+                    {
+                        int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                        if ((ex & Native.WS_EX_TOOLWINDOW) == 0 && (ex & Native.WS_EX_TOPMOST) == 0)
+                            floatingAboveNormalApp = true;
+                    }
+                }
+                if (foundBelow >= shells.Length)
+                {
+                    if (floatingAboveNormalApp)
+                    {
+                        Config.LogEvent("Z序自愈: 检测到全屏磁贴墙浮在普通窗口之上，已强制压回壁纸正上方");
+                        PlaceAboveDesktop();
+                    }
+                    return;
+                }
                 h = Native.GetWindow(h, Native.GW_HWNDNEXT);
             }
             Config.LogEvent("Z序自愈: 已将 v5 磁贴墙重新置回壁纸上方");
@@ -1109,6 +1158,7 @@ namespace TileDesk
         private void RebuildCardVisuals()
         {
             hoveredSlot = null;
+            gamepadFocusIdx = -1;
             TileCanvas.Children.Clear();
             cards.Clear();
 
@@ -1267,6 +1317,11 @@ namespace TileDesk
                 }
                 // 亚克力性能模式由底层官方 DesktopAcrylicController 全权负责着色与压光，不再重复叠 glassPlate 导致浑浊！
 
+                bool hasSvgIcon = SvgIconPack.TryResolveForEntry(entry, cfg, out var svgImg, out Windows.UI.Color svgTint);
+                byte glowR = hasSvgIcon ? svgTint.R : entry.Tint.R;
+                byte glowG = hasSvgIcon ? svgTint.G : entry.Tint.G;
+                byte glowB = hasSvgIcon ? svgTint.B : entry.Tint.B;
+
                 // 淡淡主题色微光（随 cardOpacity 缩放）
                 byte glowA = (byte)Math.Clamp((int)Math.Round(28.0 * cardOp), 0, 60);
                 container.Children.Add(new Border
@@ -1276,16 +1331,30 @@ namespace TileDesk
                     {
                         GradientStops =
                         {
-                            new GradientStop { Color = Windows.UI.Color.FromArgb(glowA, entry.Tint.R, entry.Tint.G, entry.Tint.B), Offset = 0 },
-                            new GradientStop { Color = Windows.UI.Color.FromArgb(0, entry.Tint.R, entry.Tint.G, entry.Tint.B), Offset = 1 }
+                            new GradientStop { Color = Windows.UI.Color.FromArgb(glowA, glowR, glowG, glowB), Offset = 0 },
+                            new GradientStop { Color = Windows.UI.Color.FromArgb(0, glowR, glowG, glowB), Offset = 1 }
                         }
                     }
                 });
 
                 // 前景图标与分组迷你网格始终保持 100% 实色锐利，绝不随 cardOpacity 发灰变淡！
-                if (isNonEmptyGroup)
+                // 若命中现代 SVG 图标（右键手选或全局系统 SVG 图标集启用），优先渲染高清 SVG 矢量图标，保持极简纯净
+                if (hasSvgIcon)
                 {
-                    container.Children.Add(TileCardFactory.BuildGroupMiniGrid(entry, draggingOutMember));
+                    container.Children.Add(new Image
+                    {
+                        Source = svgImg,
+                        Width = cardW * 0.46,
+                        Height = cardW * 0.46,
+                        Margin = cfg.showLabels ? new Thickness(0, 0, 0, 20) : new Thickness(0),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                }
+                else if (isNonEmptyGroup)
+                {
+                    double labelReserve = cfg.showLabels ? 28.0 : 0.0;
+                    container.Children.Add(TileCardFactory.BuildGroupMiniGrid(entry, draggingOutMember, labelReserve));
                 }
                 else if (entry.IconSource != null)
                 {
@@ -1294,18 +1363,36 @@ namespace TileDesk
                         Source = entry.IconSource,
                         Width = cardW * 0.44,
                         Height = cardW * 0.44,
+                        Margin = cfg.showLabels ? new Thickness(0, 0, 0, 20) : new Thickness(0),
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center
                     });
                 }
             }
 
-            // 悬停标签（统一风格：默认隐藏，悬停渐入）
+            // 悬停/常显标签（悬停显示时在底部叠加柔和且清晰可读的深渐隐阴影托底白字，常显分组卡限定单行防止向上侵占第 3 行缩略图）
+            Brush labelShadowBg = !cfg.showLabels
+                ? new LinearGradientBrush
+                {
+                    StartPoint = new Windows.Foundation.Point(0.5, 0),
+                    EndPoint = new Windows.Foundation.Point(0.5, 1),
+                    GradientStops =
+                    {
+                        new GradientStop { Color = Windows.UI.Color.FromArgb(0, 0, 0, 0), Offset = 0.0 },
+                        new GradientStop { Color = Windows.UI.Color.FromArgb(72, 0, 0, 0), Offset = 0.36 },
+                        new GradientStop { Color = Windows.UI.Color.FromArgb(148, 0, 0, 0), Offset = 0.72 },
+                        new GradientStop { Color = Windows.UI.Color.FromArgb(196, 0, 0, 0), Offset = 1.0 }
+                    }
+                }
+                : null;
             var labelPlate = new Border
             {
                 VerticalAlignment = VerticalAlignment.Bottom,
-                Padding = new Thickness(6, 4, 6, 7),
+                Background = labelShadowBg,
+                CornerRadius = new CornerRadius(0, 0, cardRad, cardRad),
+                Padding = !cfg.showLabels ? new Thickness(6, 20, 6, 7) : new Thickness(6, 4, 6, 7),
                 Opacity = cfg.showLabels ? 1.0 : 0.0,
+                OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(130) },
                 IsHitTestVisible = false,
                 Child = new TextBlock
                 {
@@ -1314,7 +1401,7 @@ namespace TileDesk
                     Foreground = new SolidColorBrush(Colors.White),
                     TextAlignment = TextAlignment.Center,
                     TextTrimming = TextTrimming.CharacterEllipsis,
-                    MaxLines = 2
+                    MaxLines = (cfg.showLabels && isNonEmptyGroup) ? 1 : 2
                 }
             };
             container.Children.Add(labelPlate);
@@ -1386,6 +1473,874 @@ namespace TileDesk
             return slot;
         }
 
+        // ================================================================
+        //  掌机 / Xbox 手柄（XInput）全桌面多区域 + 全弹窗导航 + 智能避让 HUD
+        // ================================================================
+
+        private static readonly GamepadHintItem[] HintsWall =
+        {
+            GamepadHintItem.Pill("十字键/摇杆", "选卡"),
+            GamepadHintItem.A("打开"),
+            GamepadHintItem.X("菜单"),
+            GamepadHintItem.Pill("LB/RB", "切区域"),
+            GamepadHintItem.Pill("Menu", "开始"),
+            GamepadHintItem.Y("设置"),
+            GamepadHintItem.B("退出")
+        };
+
+        private static readonly GamepadHintItem[] HintsWallWithAi =
+        {
+            GamepadHintItem.Pill("十字键/摇杆", "选卡"),
+            GamepadHintItem.A("打开"),
+            GamepadHintItem.X("菜单"),
+            GamepadHintItem.Pill("LB/RB", "切区域"),
+            GamepadHintItem.Pill("Menu", "开始"),
+            GamepadHintItem.Pill("View", "AI助手"),
+            GamepadHintItem.Y("设置"),
+            GamepadHintItem.B("退出")
+        };
+
+        private static readonly GamepadHintItem[] HintsInputDialog =
+        {
+            GamepadHintItem.Pill("方向键", "切换"),
+            GamepadHintItem.A("虚拟键盘/确认"),
+            GamepadHintItem.B("取消")
+        };
+
+        private static readonly GamepadHintItem[] HintsAiChat =
+        {
+            GamepadHintItem.Pill("方向键", "切控件/调下拉"),
+            GamepadHintItem.A("输入/执行"),
+            GamepadHintItem.Pill("LB/RB", "切会话"),
+            GamepadHintItem.X("新会话"),
+            GamepadHintItem.Y("接口配置"),
+            GamepadHintItem.B("收起")
+        };
+
+        private static readonly GamepadHintItem[] HintsAiProfiles =
+        {
+            GamepadHintItem.Pill("方向键", "选配置项"),
+            GamepadHintItem.A("虚拟键盘/执行"),
+            GamepadHintItem.Pill("LB/RB", "切方案"),
+            GamepadHintItem.X("拉取模型"),
+            GamepadHintItem.B("返回对话")
+        };
+
+        private static readonly GamepadHintItem[] HintsGroup =
+        {
+            GamepadHintItem.Pill("十字键/摇杆", "选应用"),
+            GamepadHintItem.A("启动"),
+            GamepadHintItem.X("菜单"),
+            GamepadHintItem.B("返回桌面")
+        };
+
+        private static readonly GamepadHintItem[] HintsMenu =
+        {
+            GamepadHintItem.Pill("↑↓", "选择"),
+            GamepadHintItem.A("确认"),
+            GamepadHintItem.B("关闭")
+        };
+
+        private static readonly GamepadHintItem[] HintsSettings =
+        {
+            GamepadHintItem.Pill("↑↓", "选设置"),
+            GamepadHintItem.Pill("←→", "调节"),
+            GamepadHintItem.Pill("LB/RB", "切分类"),
+            GamepadHintItem.A("切换"),
+            GamepadHintItem.B("关闭")
+        };
+
+        private static readonly GamepadHintItem[] HintsSvgPicker =
+        {
+            GamepadHintItem.Pill("十字键/摇杆", "选图标"),
+            GamepadHintItem.A("应用"),
+            GamepadHintItem.X("恢复默认"),
+            GamepadHintItem.B("取消")
+        };
+
+        private static readonly GamepadHintItem[] HintsDock =
+        {
+            GamepadHintItem.Pill("←→", "切控件"),
+            GamepadHintItem.A("执行"),
+            GamepadHintItem.X("菜单"),
+            GamepadHintItem.Pill("↑", "回磁贴"),
+            GamepadHintItem.Pill("Menu", "开始"),
+            GamepadHintItem.Pill("LB/RB", "切区域"),
+            GamepadHintItem.B("退出")
+        };
+
+        private bool CanAcceptGamepadInput()
+        {
+            if (wallHidden || dragging || externalDragging || pressDown)
+            {
+                if (gamepadZone != GamepadZone.None || gamepadFocusIdx >= 0)
+                    ClearAllGamepadFocus(hideHud: true);
+                return false;
+            }
+            // 系统触摸/手柄虚拟键盘显示期间（它是 WS_EX_NOACTIVATE 悬浮窗，前台仍停留在当前应用窗口）：
+            // 必须 100% 放开手柄控制权给系统虚拟键盘，防止截获方向键/A 键导致虚拟键盘按键无反应！
+            if (Native.IsTouchKeyboardVisibleOrGrace())
+            {
+                gamepadHud?.HideImmediately();
+                return false;
+            }
+            IntPtr fg = Native.GetForegroundWindow();
+            bool fgIsDesktop = fg == IntPtr.Zero || fg == hwnd;
+            if (!fgIsDesktop)
+            {
+                gamepadFgClsBuf.Clear();
+                if (Native.GetClassName(fg, gamepadFgClsBuf, gamepadFgClsBuf.Capacity) > 0)
+                {
+                    string c = gamepadFgClsBuf.ToString();
+                    fgIsDesktop = string.Equals(c, "Progman", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(c, "WorkerW", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            // 本应用弹窗打开时：前台为该弹窗或仍停留在桌面外壳（避免 Foreground Lock 拦阻导致打开即失灵）均允许手柄操作；
+            // 一旦切到外部应用/游戏，则立刻放行不干扰。
+            if (InputDialogWindow.IsOpen)
+                return fg == InputDialogWindow.ActiveHwnd || fgIsDesktop;
+            if (SvgIconPickerWindow.IsOpen)
+                return fg == SvgIconPickerWindow.ActiveHwnd || fgIsDesktop;
+            if (AcrylicMenuWindow.IsOpen)
+                return true;
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+                return fg == aiChatWindow.Hwnd || fgIsDesktop;
+            if (settingsWin != null)
+                return fg == settingsWin.Hwnd || fgIsDesktop;
+            if (groupOverlay != null && groupOverlay.IsOpen)
+                return true;
+
+            if (!fgIsDesktop && (gamepadZone != GamepadZone.None || gamepadFocusIdx >= 0))
+                ClearAllGamepadFocus(hideHud: true);
+            return fgIsDesktop;
+        }
+
+        /// <summary>
+        /// 当系统任务栏（Shell_TrayWnd）处于前台时：
+        ///   · 绝不拦截 ←/→/A/X（100% 留给 Windows 原生手柄导航，不双触发、不误选桌面卡片）；
+        ///   · 仅协助提供 LB/RB（Shift+Tab / Tab 在开始按钮与任务栏区自由切换）与 B/离栏方向键（返回卡片区域），彻底消除死路！
+        /// </summary>
+        private bool TryHandleNativeTaskbarAssist(ushort pressed, int dx, int dy)
+        {
+            if (wallHidden || dragging || externalDragging || Native.IsTouchKeyboardVisibleOrGrace()) return false;
+            // 若任一应用弹窗已打开，绝不从任务栏把底层磁贴墙抢回前台
+            if (InputDialogWindow.IsOpen || SvgIconPickerWindow.IsOpen || AcrylicMenuWindow.IsOpen
+                || (aiChatWindow != null && aiChatWindow.IsShown) || settingsWin != null)
+                return false;
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+
+            gamepadFgClsBuf.Clear();
+            if (Native.GetClassName(fg, gamepadFgClsBuf, gamepadFgClsBuf.Capacity) <= 0) return false;
+            string cls = gamepadFgClsBuf.ToString();
+            if (!string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(cls, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            const ushort BTN_START = 0x0010;
+            const ushort BTN_B = 0x2000;
+            const ushort BTN_LB = 0x0100;
+            const ushort BTN_RB = 0x0200;
+
+            if ((pressed & BTN_START) != 0)
+            {
+                Native.SendVirtualKey(0x5B); // VK_LWIN 直接打开开始菜单
+                return true;
+            }
+            if ((pressed & BTN_LB) != 0)
+            {
+                Native.SendVirtualKey(0x09, withShift: true); // Shift + Tab 切向开始按钮/左侧区
+                return true;
+            }
+            if ((pressed & BTN_RB) != 0)
+            {
+                Native.SendVirtualKey(0x09); // Tab 切向任务栏应用区/托盘区
+                return true;
+            }
+            if ((pressed & BTN_B) != 0 || (dy > 0 && IsTaskbarAtTop()) || (dy < 0 && IsTaskbarAtBottom()))
+            {
+                Native.SendVirtualKey(0x1B); // 先发 VK_ESCAPE 退出任务栏焦点，延迟 40ms 再拉回桌面，避免异步 ESC 覆盖焦点
+                _ = Task.Delay(40).ContinueWith(_ =>
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (!isWallClosing && !wallHidden)
+                            RestoreDesktopFocusForGamepad(selectCard: true);
+                    }));
+                return true;
+            }
+            return false;
+        }
+
+        private void RestoreDesktopFocusForGamepad(bool selectCard)
+        {
+            WakeWallForGamepad();
+            // 严禁对全屏底墙 hwnd 调 BringWindowToTop：先温和设焦再立刻锁回壁纸正上方，绝不遮挡任何普通窗口！
+            Native.SetForegroundWindow(hwnd);
+            PlaceAboveDesktop();
+            if (selectCard && cards.Count > 0)
+            {
+                gamepadZone = GamepadZone.Wall;
+                int target = (gamepadFocusIdx >= 0 && gamepadFocusIdx < cards.Count) ? gamepadFocusIdx : 0;
+                SetGamepadCardFocus(target);
+                RefreshGamepadHud();
+            }
+        }
+
+        private void WakeWallForGamepad()
+        {
+            if (idleHidden)
+            {
+                idleHidden = false;
+                KeepAboveDesktop();
+                UpdateWallFadeTarget();
+            }
+        }
+
+        private static bool IsTaskbarAtTop()
+        {
+            DrawingRect scr = Native.PrimaryScreenBounds();
+            DrawingRect wa = Native.PrimaryWorkingArea();
+            return wa.Top > scr.Top + 4;
+        }
+
+        private static bool IsTaskbarAtBottom()
+        {
+            DrawingRect scr = Native.PrimaryScreenBounds();
+            DrawingRect wa = Native.PrimaryWorkingArea();
+            return wa.Bottom < scr.Bottom - 4;
+        }
+
+        /// <summary>构建当前可用的底部控制槽位（0=上一曲, 1=播放/暂停, 2=下一曲, 3=回收站, 4=控制中心）。</summary>
+        private List<int> GetAvailableDockSlots()
+        {
+            var slots = new List<int>(5);
+            if (widgetsBar != null && widgetsBar.IsNowPlayingGamepadSelectable)
+            {
+                slots.Add(0);
+                slots.Add(1);
+                slots.Add(2);
+            }
+            slots.Add(3);
+            slots.Add(4);
+            return slots;
+        }
+
+        private void ClearDockFocus()
+        {
+            gamepadDockCode = -1;
+            widgetsBar?.SetGamepadMediaFocus(-1);
+            widgetsBar?.SetGamepadCornerReveal(false);
+            cornerButtons?.SetGamepadFocus(-1);
+        }
+
+        private void ClearAllGamepadFocus(bool hideHud)
+        {
+            gamepadZone = GamepadZone.None;
+            SetGamepadCardFocus(-1);
+            ClearDockFocus();
+            if (hideHud) gamepadHud?.HideImmediately();
+        }
+
+        private void EnterDockZone(bool preferRightSide)
+        {
+            SetGamepadCardFocus(-1);
+            var slots = GetAvailableDockSlots();
+            if (slots.Count == 0) return;
+            gamepadZone = GamepadZone.BottomDock;
+            int idx = preferRightSide ? slots.Count - 1 : 0;
+            // 若偏右侧且有回收站/控制钮，默认落到回收站或控制中心；否则落到播放/暂停
+            if (!preferRightSide && slots.Contains(1)) idx = slots.IndexOf(1);
+            else if (preferRightSide && slots.Contains(3)) idx = slots.IndexOf(3);
+            ApplyDockFocusIndex(idx, slots);
+            RefreshGamepadHud();
+        }
+
+        private void ApplyDockFocusIndex(int slotPos, List<int> slots)
+        {
+            if (slots == null || slots.Count == 0) { ClearDockFocus(); return; }
+            int pos = Math.Clamp(slotPos, 0, slots.Count - 1);
+            int code = slots[pos];
+            gamepadDockCode = code;
+            if (code <= 2)
+            {
+                widgetsBar?.SetGamepadMediaFocus(code);
+                widgetsBar?.SetGamepadCornerReveal(false);
+                cornerButtons?.SetGamepadFocus(-1);
+            }
+            else
+            {
+                widgetsBar?.SetGamepadMediaFocus(-1);
+                widgetsBar?.SetGamepadCornerReveal(true);
+                cornerButtons?.SetGamepadFocus(code == 3 ? 0 : 1);
+            }
+        }
+
+        /// <summary>清空桌面自身选中并发送 Win+T 将焦点平滑交接给 Windows 11 原生任务栏手柄导航（随后 100% 由原生接管，零双触发冲突）。</summary>
+        private void HandOffToNativeTaskbar()
+        {
+            ClearAllGamepadFocus(hideHud: true);
+            Native.SendVirtualKey(0x54, withWin: true); // Win + T 聚焦 Win11 原生任务栏
+        }
+
+        private DrawingRect GetCurrentWallFocusScreenRect()
+        {
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= cards.Count || !Native.GetWindowRect(hwnd, out RECT wr))
+                return DrawingRect.Empty;
+            CardSlot s = cards[gamepadFocusIdx];
+            double sc = Native.GetWindowScale(hwnd);
+            double dipX = pad + s.Col * (cardW + gap);
+            double dipY = pad + s.Row * (cardH + gap) - WallScroller.VerticalOffset;
+            return new DrawingRect(
+                wr.Left + (int)Math.Round(dipX * sc),
+                wr.Top + (int)Math.Round(dipY * sc),
+                Math.Max(20, (int)Math.Round(cardW * sc)),
+                Math.Max(20, (int)Math.Round(cardH * sc)));
+        }
+
+        private DrawingRect GetCurrentDockFocusScreenRect()
+        {
+            if (gamepadDockCode < 0) return DrawingRect.Empty;
+            if (gamepadDockCode <= 2) return widgetsBar?.GetNowPlayingScreenRect() ?? DrawingRect.Empty;
+            return cornerButtons?.GetButtonScreenRect(gamepadDockCode == 3 ? 0 : 1) ?? DrawingRect.Empty;
+        }
+
+        private void RefreshGamepadHud()
+        {
+            if (gamepadHud == null) return;
+            if (InputDialogWindow.IsOpen)
+            {
+                gamepadHud.ShowHints("input", HintsInputDialog, InputDialogWindow.GetActiveScreenRect(), preferTop: false);
+                return;
+            }
+            if (SvgIconPickerWindow.IsOpen)
+            {
+                DrawingRect rc = DrawingRect.Empty;
+                if (Native.GetWindowRect(SvgIconPickerWindow.ActiveHwnd, out RECT pr))
+                    rc = new DrawingRect(pr.Left, pr.Top, pr.Right - pr.Left, pr.Bottom - pr.Top);
+                gamepadHud.ShowHints("svg", HintsSvgPicker, rc, preferTop: false);
+                return;
+            }
+            if (AcrylicMenuWindow.IsOpen)
+            {
+                gamepadHud.ShowHints("menu", HintsMenu, AcrylicMenuWindow.GetActiveScreenRect(), preferTop: false);
+                return;
+            }
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                bool prof = aiChatWindow.IsProfilesOpen;
+                gamepadHud.ShowHints(prof ? "ai-prof" : "ai-chat", prof ? HintsAiProfiles : HintsAiChat, aiChatWindow.GetFocusScreenRect(), preferTop: false);
+                return;
+            }
+            if (settingsWin != null)
+            {
+                gamepadHud.ShowHints("settings", HintsSettings, settingsWin.GetFocusScreenRect(), preferTop: false);
+                return;
+            }
+            if (groupOverlay != null && groupOverlay.IsOpen)
+            {
+                gamepadHud.ShowHints("group", HintsGroup, groupOverlay.GetPanelScreenRect(), preferTop: false);
+                return;
+            }
+            if (gamepadZone == GamepadZone.BottomDock)
+            {
+                gamepadHud.ShowHints("dock", HintsDock, GetCurrentDockFocusScreenRect(), preferTop: true);
+                return;
+            }
+            if (gamepadZone == GamepadZone.Wall && gamepadFocusIdx >= 0)
+            {
+                gamepadHud.ShowHints(cfg.enableAiAssistant ? "wall-ai" : "wall",
+                    cfg.enableAiAssistant ? HintsWallWithAi : HintsWall,
+                    GetCurrentWallFocusScreenRect(), preferTop: false);
+            }
+        }
+
+        private void OnGamepadNavigate(int dx, int dy)
+        {
+            // 1) 弹窗层优先路由
+            if (InputDialogWindow.IsOpen)
+            {
+                InputDialogWindow.MoveGamepadFocus(dx, dy);
+                RefreshGamepadHud();
+                return;
+            }
+            if (SvgIconPickerWindow.IsOpen)
+            {
+                SvgIconPickerWindow.MoveGamepadSelection(dx, dy);
+                RefreshGamepadHud();
+                return;
+            }
+            if (AcrylicMenuWindow.IsOpen)
+            {
+                if (dy != 0) AcrylicMenuWindow.MoveGamepadSelection(dy);
+                RefreshGamepadHud();
+                return;
+            }
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                aiChatWindow.MoveGamepadFocus(dx, dy);
+                RefreshGamepadHud();
+                return;
+            }
+            if (settingsWin != null)
+            {
+                if (dy != 0) settingsWin.MoveGamepadFocus(dy);
+                else if (dx != 0) settingsWin.AdjustGamepadValue(dx);
+                RefreshGamepadHud();
+                return;
+            }
+
+            WakeWallForGamepad();
+            if (groupOverlay != null && groupOverlay.IsOpen)
+            {
+                groupOverlay.MoveGamepadFocus(dx, dy);
+                RefreshGamepadHud();
+                return;
+            }
+
+            // 2) 底部播放器 & 右下角按钮区域路由
+            if (gamepadZone == GamepadZone.BottomDock)
+            {
+                var slots = GetAvailableDockSlots();
+                if (dy < 0)
+                {
+                    ClearDockFocus();
+                    if (cards.Count > 0)
+                    {
+                        gamepadZone = GamepadZone.Wall;
+                        int best = 0;
+                        int maxRow = -1;
+                        for (int i = 0; i < cards.Count; i++)
+                            if (cards[i].Row > maxRow) { maxRow = cards[i].Row; best = i; }
+                        SetGamepadCardFocus(best);
+                        RefreshGamepadHud();
+                    }
+                    else
+                    {
+                        gamepadZone = GamepadZone.None;
+                        gamepadHud?.HideImmediately();
+                    }
+                    return;
+                }
+                if (dy > 0 && IsTaskbarAtBottom())
+                {
+                    HandOffToNativeTaskbar();
+                    return;
+                }
+                if (dx != 0 && slots.Count > 0)
+                {
+                    int curPos = slots.IndexOf(gamepadDockCode);
+                    int next = curPos < 0 ? 0 : (curPos + (dx > 0 ? 1 : -1) + slots.Count) % slots.Count;
+                    ApplyDockFocusIndex(next, slots);
+                }
+                RefreshGamepadHud();
+                return;
+            }
+
+            // 3) 主磁贴墙区域 2D 空间导航（越界自动无缝交接至顶部任务栏或底部播放器/按钮区）
+            if (cards.Count == 0)
+            {
+                EnterDockZone(preferRightSide: false);
+                return;
+            }
+
+            gamepadZone = GamepadZone.Wall;
+            int nextIdx = -1;
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= cards.Count)
+            {
+                double scrollOff = WallScroller.VerticalOffset;
+                double bestRank = double.MaxValue;
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    double cy = pad + cards[i].Row * (cardH + gap);
+                    if (cy + cardH < scrollOff) continue;
+                    double rank = cards[i].Row * 1000.0 + cards[i].Col;
+                    if (rank < bestRank) { bestRank = rank; nextIdx = i; }
+                }
+                if (nextIdx < 0) nextIdx = 0;
+            }
+            else
+            {
+                CardSlot cur = cards[gamepadFocusIdx];
+                double bestScore = double.MaxValue;
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    if (i == gamepadFocusIdx) continue;
+                    int vx = cards[i].Col - cur.Col;
+                    int vy = cards[i].Row - cur.Row;
+                    int mainAxis = dx != 0 ? vx * dx : vy * dy;
+                    if (mainAxis <= 0) continue;
+                    int crossAxis = dx != 0 ? Math.Abs(vy) : Math.Abs(vx);
+                    double score = mainAxis + crossAxis * 2.6;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        nextIdx = i;
+                    }
+                }
+
+                // 上下越界无缝交接至系统任务栏或底部播放器/按钮区
+                if (nextIdx < 0 && dy < 0 && IsTaskbarAtTop())
+                {
+                    HandOffToNativeTaskbar();
+                    return;
+                }
+                if (nextIdx < 0 && dy > 0)
+                {
+                    bool rightHalf = cur.Col >= Math.Max(1, cols / 2);
+                    EnterDockZone(preferRightSide: rightHalf);
+                    return;
+                }
+            }
+
+            if (nextIdx >= 0 && nextIdx < cards.Count)
+                SetGamepadCardFocus(nextIdx);
+            RefreshGamepadHud();
+        }
+
+        private void SetGamepadCardFocus(int idx)
+        {
+            gamepadFocusIdx = (idx >= 0 && idx < cards.Count) ? idx : -1;
+            if (gamepadFocusIdx < 0)
+            {
+                if (hoveredSlot != null) SetCardHoverVisual(hoveredSlot, false);
+                return;
+            }
+            CardSlot slot = cards[gamepadFocusIdx];
+            SetCardHoverVisual(slot, true, gamepadFocus: true);
+
+            double topY = pad + slot.Row * (cardH + gap);
+            double botY = topY + cardH + pad;
+            double curOff = WallScroller.VerticalOffset;
+            double vh = WallScroller.ViewportHeight > 60 ? WallScroller.ViewportHeight : (RootGrid.ActualHeight > 60 ? RootGrid.ActualHeight : 800);
+            if (topY < curOff + 16)
+                WallScroller.ChangeView(null, Math.Max(0, topY - 24), null, false);
+            else if (botY > curOff + vh - 16)
+                WallScroller.ChangeView(null, Math.Max(0, botY - vh + 24), null, false);
+        }
+
+        private void OnGamepadConfirm()
+        {
+            if (InputDialogWindow.IsOpen)
+            {
+                InputDialogWindow.ActivateGamepadFocus();
+                RefreshGamepadHud();
+                return;
+            }
+            if (SvgIconPickerWindow.IsOpen)
+            {
+                SvgIconPickerWindow.ConfirmGamepadSelection();
+                RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            if (AcrylicMenuWindow.IsOpen)
+            {
+                AcrylicMenuWindow.ConfirmGamepadSelection();
+                RefreshGamepadHud();
+                return;
+            }
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                aiChatWindow.ActivateGamepadFocus();
+                RefreshGamepadHud();
+                return;
+            }
+            if (settingsWin != null)
+            {
+                settingsWin.ActivateGamepadFocus();
+                RefreshGamepadHud();
+                return;
+            }
+
+            WakeWallForGamepad();
+            if (groupOverlay != null && groupOverlay.IsOpen)
+            {
+                if (groupOverlay.ActivateGamepadFocus()) gamepadHud?.HideImmediately();
+                else RefreshGamepadHud();
+                return;
+            }
+            if (gamepadZone == GamepadZone.BottomDock)
+            {
+                var slots = GetAvailableDockSlots();
+                if (slots.Contains(gamepadDockCode))
+                {
+                    int code = gamepadDockCode;
+                    if (code <= 2)
+                    {
+                        widgetsBar?.TriggerGamepadMedia(code);
+                    }
+                    else if (code == 3)
+                    {
+                        Native.OpenFileOrFolder("shell:RecycleBinFolder");
+                    }
+                    else if (code == 4)
+                    {
+                        DrawingRect rc = cornerButtons?.GetButtonScreenRect(1) ?? DrawingRect.Empty;
+                        int mx = rc.Width > 0 ? rc.Left : Native.PrimaryWorkingArea().Right - 220;
+                        int my = rc.Height > 0 ? rc.Top : Native.PrimaryWorkingArea().Bottom - 360;
+                        AcrylicMenuWindow.ShowAt(mx, my, BuildControlMenuItems(), selectFirst: true);
+                    }
+                }
+                else if (slots.Count > 0)
+                {
+                    ApplyDockFocusIndex(0, slots);
+                }
+                RefreshGamepadHud();
+                return;
+            }
+
+            if (cards.Count == 0) return;
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= cards.Count)
+            {
+                OnGamepadNavigate(1, 0);
+                return;
+            }
+            CardSlot slot = cards[gamepadFocusIdx];
+            if (slot.Entry.IsGroup)
+            {
+                OpenGroupPopup(slot.Entry);
+                groupOverlay?.MoveGamepadFocus(0, 0);
+                RefreshGamepadHud();
+            }
+            else if (!string.IsNullOrEmpty(slot.Entry.Path))
+            {
+                Native.OpenFileOrFolder(slot.Entry.Path);
+                gamepadHud?.HideImmediately();
+            }
+        }
+
+        private void OnGamepadCancel()
+        {
+            if (InputDialogWindow.IsOpen)
+            {
+                InputDialogWindow.CancelGamepad();
+                RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            if (SvgIconPickerWindow.IsOpen)
+            {
+                SvgIconPickerWindow.CloseActive();
+                RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            if (AcrylicMenuWindow.IsOpen)
+            {
+                AcrylicMenuWindow.CloseActive();
+                RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                if (aiChatWindow.CancelFromGamepad())
+                    RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            if (settingsWin != null)
+            {
+                try { settingsWin.Close(); } catch { }
+                RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            if (groupOverlay != null && groupOverlay.IsOpen)
+            {
+                groupOverlay.Close();
+                RefreshGamepadHud();
+                return;
+            }
+            ClearAllGamepadFocus(hideHud: true);
+        }
+
+        private void OnGamepadContextMenu()
+        {
+            if (InputDialogWindow.IsOpen) return;
+            if (SvgIconPickerWindow.IsOpen)
+            {
+                SvgIconPickerWindow.ClearGamepadSelection();
+                RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            if (AcrylicMenuWindow.IsOpen)
+            {
+                AcrylicMenuWindow.CloseActive();
+                RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                aiChatWindow.TriggerGamepadSecondaryAction();
+                RefreshGamepadHud();
+                return;
+            }
+            if (settingsWin != null) return;
+
+            WakeWallForGamepad();
+            if (groupOverlay != null && groupOverlay.IsOpen)
+            {
+                groupOverlay.OpenGamepadContextMenu();
+                RefreshGamepadHud();
+                return;
+            }
+            if (gamepadZone == GamepadZone.BottomDock)
+            {
+                var slots = GetAvailableDockSlots();
+                if (slots.Contains(gamepadDockCode))
+                {
+                    int code = gamepadDockCode;
+                    DrawingRect rc = cornerButtons?.GetButtonScreenRect(code == 3 ? 0 : 1) ?? DrawingRect.Empty;
+                    int mx = rc.Width > 0 ? rc.Left : Native.PrimaryWorkingArea().Right - 220;
+                    int my = rc.Height > 0 ? rc.Top : Native.PrimaryWorkingArea().Bottom - 260;
+                    if (code == 3)
+                        AcrylicMenuWindow.ShowAt(mx, my, BuildTrashMenuItems(), selectFirst: true);
+                    else if (code == 4)
+                        AcrylicMenuWindow.ShowAt(mx, my, BuildControlMenuItems(), selectFirst: true);
+                }
+                RefreshGamepadHud();
+                return;
+            }
+
+            if (cards.Count == 0) return;
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= cards.Count) OnGamepadNavigate(1, 0);
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= cards.Count) return;
+
+            CardSlot slot = cards[gamepadFocusIdx];
+            if (!Native.GetWindowRect(hwnd, out RECT winRc)) return;
+            double sc = Native.GetWindowScale(hwnd);
+            double dipX = pad + slot.Col * (cardW + gap) + cardW * 0.5;
+            double dipY = pad + slot.Row * (cardH + gap) - WallScroller.VerticalOffset + cardH * 0.5;
+            int scrX = winRc.Left + (int)Math.Round(dipX * sc);
+            int scrY = winRc.Top + (int)Math.Round(dipY * sc);
+            AcrylicMenuWindow.ShowAt(scrX, scrY, BuildTileMenuItems(slot.Entry), selectFirst: true);
+            RefreshGamepadHud();
+        }
+
+        private void OnGamepadOpenSettings()
+        {
+            if (InputDialogWindow.IsOpen || SvgIconPickerWindow.IsOpen || AcrylicMenuWindow.IsOpen) return;
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                aiChatWindow.ToggleProfilesFromGamepad();
+                RefreshGamepadHud();
+                return;
+            }
+            if (settingsWin != null)
+            {
+                try { settingsWin.Close(); } catch { }
+                RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            WakeWallForGamepad();
+            OpenSettings("wall", openedByGamepad: true);
+            RefreshGamepadHud();
+        }
+
+        private void OnGamepadStartMenu()
+        {
+            // 若在全屏弹窗/输入框/AI 窗口内不误触开始菜单；在桌面/Dock/分组下按 Menu(Start) 一键打开开始菜单
+            if (InputDialogWindow.IsOpen || SvgIconPickerWindow.IsOpen || settingsWin != null
+                || (aiChatWindow != null && aiChatWindow.IsShown))
+                return;
+            if (AcrylicMenuWindow.IsOpen) AcrylicMenuWindow.CloseActive();
+            if (groupOverlay != null && groupOverlay.IsOpen) groupOverlay.Close();
+            ClearAllGamepadFocus(hideHud: true);
+            Native.SendVirtualKey(0x5B); // VK_LWIN 唤出 Windows 11 开始菜单（交由系统原生手柄控制）
+        }
+
+        private void OnGamepadViewButton()
+        {
+            if (!cfg.enableAiAssistant) return;
+            if (InputDialogWindow.IsOpen || SvgIconPickerWindow.IsOpen || AcrylicMenuWindow.IsOpen || settingsWin != null) return;
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                if (aiChatWindow.CancelFromGamepad())
+                    RestoreDesktopFocusForGamepad(selectCard: false);
+                RefreshGamepadHud();
+                return;
+            }
+            WakeWallForGamepad();
+            OpenAiChat(null, openProfilesManager: false, openedByGamepad: true);
+            RefreshGamepadHud();
+        }
+
+        private void OnGamepadPage(int dir)
+        {
+            if (InputDialogWindow.IsOpen || SvgIconPickerWindow.IsOpen || AcrylicMenuWindow.IsOpen) return;
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                aiChatWindow.MoveGamepadSessionOrProfile(dir);
+                RefreshGamepadHud();
+                return;
+            }
+            if (settingsWin != null)
+            {
+                settingsWin.MoveGamepadCategory(dir);
+                RefreshGamepadHud();
+                return;
+            }
+            WakeWallForGamepad();
+            if (groupOverlay != null && groupOverlay.IsOpen)
+            {
+                groupOverlay.ScrollByGamepad(dir * 240);
+                RefreshGamepadHud();
+                return;
+            }
+
+            // LB / RB 在磁贴墙 <-> 底部播放器/按钮 <-> 系统任务栏（交由 Windows 原生接管）之间一键切换！
+            GamepadZone cur = gamepadZone == GamepadZone.None ? GamepadZone.Wall : gamepadZone;
+            if (cur == GamepadZone.Wall)
+            {
+                if (dir > 0) EnterDockZone(preferRightSide: false);
+                else HandOffToNativeTaskbar();
+            }
+            else // BottomDock
+            {
+                if (dir > 0) HandOffToNativeTaskbar();
+                else if (cards.Count > 0)
+                {
+                    ClearDockFocus();
+                    gamepadZone = GamepadZone.Wall;
+                    SetGamepadCardFocus(Math.Clamp(gamepadFocusIdx, 0, cards.Count - 1));
+                    RefreshGamepadHud();
+                }
+                else
+                {
+                    HandOffToNativeTaskbar();
+                }
+            }
+        }
+
+        private void OnGamepadScroll(double deltaY)
+        {
+            if (InputDialogWindow.IsOpen || SvgIconPickerWindow.IsOpen || AcrylicMenuWindow.IsOpen) return;
+            if (aiChatWindow != null && aiChatWindow.IsShown)
+            {
+                aiChatWindow.ScrollByGamepad(deltaY);
+                return;
+            }
+            if (settingsWin != null)
+            {
+                settingsWin.ScrollByGamepad(deltaY);
+                return;
+            }
+            WakeWallForGamepad();
+            if (groupOverlay != null && groupOverlay.IsOpen)
+            {
+                groupOverlay.ScrollByGamepad(deltaY);
+                return;
+            }
+            double target = Math.Clamp(WallScroller.VerticalOffset + deltaY, 0, Math.Max(0, WallScroller.ScrollableHeight));
+            WallScroller.ChangeView(null, target, null, true);
+        }
+
         private List<AcrylicMenuItem> BuildTileMenuItems(TileEntry entry)
         {
             var list = new List<AcrylicMenuItem>();
@@ -1398,6 +2353,9 @@ namespace TileDesk
                 list.Add(AcrylicMenuItem.Action("重命名分组…", "\uE8AC", async () => await RenameEntryAsync(entry)));
                 list.Add(AcrylicMenuItem.Action("解散分组（将文件移回桌面）", "\uE89F", () => DissolveFolder(entry.Path)));
                 list.Add(AcrylicMenuItem.Separator());
+                list.Add(AcrylicMenuItem.Action("选择现代 SVG 图标…", "\uE790", async () => await PickSvgIconAsync(entry)));
+                if (SvgIconPack.HasCustomSvg(entry, cfg))
+                    list.Add(AcrylicMenuItem.Action("清除自定义 SVG 图标", "\uE74D", () => { cfg.customSvgIcons.Remove(entry.PosKey); cfg.Save(); RebuildCardVisuals(); }));
                 list.Add(AcrylicMenuItem.Action("设置自定义封面…", "\uE91B", async () => await PickCustomCoverAsync(entry)));
                 if (DesktopScanner.FindCustomCover(entry) != null)
                     list.Add(AcrylicMenuItem.Action("清除自定义封面", "\uE74D", () => { DesktopScanner.DeleteCustomCovers(entry); ReloadDesktopAsync(); }));
@@ -1408,6 +2366,9 @@ namespace TileDesk
                 list.Add(AcrylicMenuItem.Action("打开文件所在位置", "\uE8DA", () => Native.ShowInExplorer(entry.Path)));
                 list.Add(AcrylicMenuItem.Action("属性", "\uE946", () => Native.ShowProperties(hwnd, entry.Path)));
                 list.Add(AcrylicMenuItem.Separator());
+                list.Add(AcrylicMenuItem.Action("选择现代 SVG 图标…", "\uE790", async () => await PickSvgIconAsync(entry)));
+                if (SvgIconPack.HasCustomSvg(entry, cfg))
+                    list.Add(AcrylicMenuItem.Action("清除自定义 SVG 图标", "\uE74D", () => { cfg.customSvgIcons.Remove(entry.PosKey); cfg.Save(); RebuildCardVisuals(); }));
                 list.Add(AcrylicMenuItem.Action("设置自定义封面…", "\uE91B", async () => await PickCustomCoverAsync(entry)));
                 list.Add(AcrylicMenuItem.Action("用 Steam AppID 设置封面…", "\uE91B", async () => await SetCoverBySteamIdAsync(entry)));
                 if (DesktopScanner.FindCustomCover(entry) != null)
@@ -1430,16 +2391,15 @@ namespace TileDesk
             return list;
         }
 
-        private void ShowTrashMenuAtCursor()
+        private List<AcrylicMenuItem> BuildTrashMenuItems() => new List<AcrylicMenuItem>
         {
-            AcrylicMenuWindow.ShowAtCursor(new List<AcrylicMenuItem>
-            {
-                AcrylicMenuItem.Action("打开回收站", "\uE74D", () => Native.OpenFileOrFolder("shell:RecycleBinFolder")),
-                AcrylicMenuItem.Action("清空回收站", "\uE74D", () => Native.EmptyRecycleBin(hwnd), danger: true)
-            });
-        }
+            AcrylicMenuItem.Action("打开回收站", "\uE74D", () => Native.OpenFileOrFolder("shell:RecycleBinFolder")),
+            AcrylicMenuItem.Action("清空回收站", "\uE74D", () => Native.EmptyRecycleBin(hwnd), danger: true)
+        };
 
-        private void ShowControlMenuAtCursor()
+        private void ShowTrashMenuAtCursor() => AcrylicMenuWindow.ShowAtCursor(BuildTrashMenuItems());
+
+        private List<AcrylicMenuItem> BuildControlMenuItems()
         {
             var items = new List<AcrylicMenuItem>();
             if (cfg.enableAiAssistant)
@@ -1469,12 +2429,14 @@ namespace TileDesk
                     : AcrylicMenuItem.Action($"TileDesk v{AppVersion.Text} · 检查更新…", "\uE777", () => OpenSettings("system")),
                 AcrylicMenuItem.Action("退出 TileDesk", "\uE711", () => Close())
             });
-            AcrylicMenuWindow.ShowAtCursor(items);
+            return items;
         }
 
-        public void OpenSettings() => OpenSettings("wall");
+        private void ShowControlMenuAtCursor() => AcrylicMenuWindow.ShowAtCursor(BuildControlMenuItems());
 
-        public void OpenSettings(string initialTag)
+        public void OpenSettings() => OpenSettings("wall", openedByGamepad: false);
+
+        public void OpenSettings(string initialTag, bool openedByGamepad = false)
         {
             if (settingsWin != null)
             {
@@ -1482,6 +2444,13 @@ namespace TileDesk
                 {
                     if (!string.IsNullOrWhiteSpace(initialTag)) settingsWin.SelectPage(initialTag);
                     settingsWin.Activate();
+                    Native.ActivatePopupWindow(settingsWin.Hwnd);
+                    settingsWin.DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (settingsWin == null) return;
+                        Native.ActivatePopupWindow(settingsWin.Hwnd);
+                        if (openedByGamepad) settingsWin.MoveGamepadFocus(1);
+                    });
                     return;
                 }
                 catch { settingsWin = null; }
@@ -1497,6 +2466,8 @@ namespace TileDesk
                 aiChibiNotifier?.ApplyConfig();
                 aiChatWindow?.SetAccent(accentColor);
                 if (!cfg.enableAiAssistant) aiChatWindow?.HidePopup(immediate: true);
+                gamepadNav?.SetEnabled(cfg.enableGamepadNav);
+                if (!cfg.enableGamepadNav) ClearAllGamepadFocus(hideHud: true);
                 backdropPool?.ApplyConfig(cfg);
                 if (DwmBackdropTilePool.IsPerformanceMode(cfg.wallBackdropMode))
                 {
@@ -1516,9 +2487,55 @@ namespace TileDesk
                 widgetsBar?.ApplyConfig();
                 if (reloadItems) ReloadDesktopAsync();
                 else RebuildCardVisuals();
-            }, ExitForUpdate, initialTag, openProfiles => OpenAiChat(null, openProfiles), PreviewChibiNotifications);
-            settingsWin.Closed += (s, e) => settingsWin = null;
+            }, ExitForUpdate, initialTag, openProfiles => OpenAiChat(null, openProfiles, openedByGamepad: settingsWin != null && settingsWin.IsGamepadFocused), PreviewChibiNotifications);
+            settingsWin.Closed += (s, e) =>
+            {
+                settingsWin = null;
+                if (isWallClosing) return;
+                // 仅当前台非其他主动拉起的外部窗口（如 AI 弹窗、资源管理器、记事本）时，才把焦点安全交还主桌面，避免关设置页后手柄失焦
+                if (cfg.enableGamepadNav && (aiChatWindow == null || !aiChatWindow.IsShown))
+                {
+                    IntPtr fg = Native.GetForegroundWindow();
+                    bool fgIsDesktopOrEmpty = fg == IntPtr.Zero || fg == hwnd;
+                    if (!fgIsDesktopOrEmpty)
+                    {
+                        gamepadFgClsBuf.Clear();
+                        if (Native.GetClassName(fg, gamepadFgClsBuf, gamepadFgClsBuf.Capacity) > 0)
+                        {
+                            string cls = gamepadFgClsBuf.ToString();
+                            fgIsDesktopOrEmpty = string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase);
+                        }
+                    }
+                    if (fgIsDesktopOrEmpty)
+                    {
+                        Native.SetForegroundWindow(hwnd);
+                        PlaceAboveDesktop();
+                        RefreshGamepadHud();
+                    }
+                    else
+                    {
+                        gamepadHud?.HideImmediately();
+                    }
+                }
+                else
+                {
+                    gamepadHud?.HideImmediately();
+                }
+            };
             settingsWin.Activate();
+            Native.ActivatePopupWindow(settingsWin.Hwnd);
+            var createdSettings = settingsWin;
+            createdSettings.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!ReferenceEquals(settingsWin, createdSettings)) return;
+                Native.ActivatePopupWindow(createdSettings.Hwnd);
+                if (openedByGamepad)
+                {
+                    createdSettings.MoveGamepadFocus(1);
+                    RefreshGamepadHud();
+                }
+            });
         }
 
         private void EnsureAiChatWindow()
@@ -1554,11 +2571,11 @@ namespace TileDesk
             return aiEdgeTrigger?.ResolveEdge() ?? ScreenEdge.Bottom;
         }
 
-        internal void OpenAiChat(ScreenEdge? fromEdge = null, bool openProfilesManager = false)
+        internal void OpenAiChat(ScreenEdge? fromEdge = null, bool openProfilesManager = false, bool openedByGamepad = false)
         {
             EnsureAiChatWindow();
             ScreenEdge edge = fromEdge ?? aiEdgeTrigger?.ResolveEdge() ?? ScreenEdge.Bottom;
-            aiChatWindow.ShowFromEdge(edge, openProfilesManager);
+            aiChatWindow.ShowFromEdge(edge, openProfilesManager, openedByGamepad);
         }
 
         internal void OpenAiChatForSession(string sessionId)
@@ -1662,15 +2679,24 @@ namespace TileDesk
 
         private CardSlot hoveredSlot;
 
-        private void SetCardHoverVisual(CardSlot slot, bool hovered)
+        private void SetCardHoverVisual(CardSlot slot, bool hovered, bool gamepadFocus = false)
         {
             if (hovered)
             {
                 if (hoveredSlot != null && !ReferenceEquals(hoveredSlot, slot))
                     SetCardHoverVisual(hoveredSlot, false);
                 hoveredSlot = slot;
-                slot.Container.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(225, accentColor.R, accentColor.G, accentColor.B));
-                slot.Container.BorderThickness = new Thickness(1.5);
+                // 手柄选中呈现与 Windows 11 任务栏对齐的纯白锐利高亮框，鼠标悬停保持精致主题色框
+                if (gamepadFocus)
+                {
+                    slot.Container.BorderBrush = new SolidColorBrush(Colors.White);
+                    slot.Container.BorderThickness = new Thickness(2.2);
+                }
+                else
+                {
+                    slot.Container.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(225, accentColor.R, accentColor.G, accentColor.B));
+                    slot.Container.BorderThickness = new Thickness(1.5);
+                }
                 // 原生 ScalarTransition 单一真相源：快速滑过任意多次也 100% 稳定变不透明，永不卡在半透明！
                 if (slot.CoverImg != null) slot.CoverImg.Opacity = 1.0;
                 else
@@ -2555,6 +3581,18 @@ namespace TileDesk
             OpenGroupOverlayForSlot(group, groupSlot, springLoaded: false);
         }
 
+        internal async Task PickSvgIconAsync(TileEntry entry)
+        {
+            if (entry == null) return;
+            string curId = SvgIconPack.GetCustomSvgId(entry, cfg);
+            string picked = await SvgIconPickerWindow.PickAsync(entry.Name, curId, accentColor);
+            if (picked == null) return;
+            if (picked.Length == 0) cfg.customSvgIcons.Remove(entry.PosKey);
+            else cfg.customSvgIcons[entry.PosKey] = picked;
+            cfg.Save();
+            RebuildCardVisuals();
+        }
+
         internal async Task PickCustomCoverAsync(TileEntry entry)
         {
             try
@@ -2575,7 +3613,9 @@ namespace TileDesk
 
         internal async Task SetCoverBySteamIdAsync(TileEntry entry)
         {
-            string input = await InputDialogWindow.AskAsync("Steam AppID 封面", "输入 Steam 商店数字 AppID（如 413150、730）：", entry.SteamId ?? "");
+            bool fromPad = gamepadZone != GamepadZone.None || gamepadFocusIdx >= 0;
+            string input = await InputDialogWindow.AskAsync("Steam AppID 封面", "输入 Steam 商店数字 AppID（如 413150、730）：", entry.SteamId ?? "", openedByGamepad: fromPad);
+            if (fromPad) RestoreDesktopFocusForGamepad(selectCard: false);
             if (string.IsNullOrWhiteSpace(input)) return;
             string id = input.Trim();
             string downloaded = await DesktopScanner.DownloadSteamPortraitAsync(id);
@@ -2587,8 +3627,10 @@ namespace TileDesk
         {
             bool isDir = Directory.Exists(entry.Path);
             string ext = isDir ? "" : (Path.GetExtension(entry.Path) ?? "");
+            bool fromPad = gamepadZone != GamepadZone.None || gamepadFocusIdx >= 0;
             string input = await InputDialogWindow.AskAsync(isDir ? "重命名文件夹" : "重命名磁贴",
-                isDir ? "输入新的文件夹名称：" : $"输入新名称（保留扩展名 {ext}）：", entry.Name);
+                isDir ? "输入新的文件夹名称：" : $"输入新名称（保留扩展名 {ext}）：", entry.Name, openedByGamepad: fromPad);
+            if (fromPad) RestoreDesktopFocusForGamepad(selectCard: false);
             if (string.IsNullOrWhiteSpace(input)) return;
             string clean = input.Trim();
             if (clean == entry.Name || clean.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return;
@@ -2793,6 +3835,11 @@ namespace TileDesk
             {
                 if (string.Equals(cfg.groups[i].id, oldKey, StringComparison.OrdinalIgnoreCase))
                     cfg.groups[i].id = newKey;
+            }
+            if (cfg.customSvgIcons != null && cfg.customSvgIcons.TryGetValue(oldKey, out string svgId))
+            {
+                cfg.customSvgIcons.Remove(oldKey);
+                cfg.customSvgIcons[newKey] = svgId;
             }
         }
 

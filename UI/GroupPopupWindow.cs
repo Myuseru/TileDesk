@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
@@ -9,6 +12,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace TileDesk
 {
@@ -78,6 +82,8 @@ namespace TileDesk
         // 外部拖入（Spring-Loaded）选位状态
         private int externalInsertIdx = -1;
         private int lastDropSlotIdx = -1;
+        private int gamepadFocusIdx = -1;
+        private Windows.UI.Color panelAccent = Windows.UI.Color.FromArgb(255, 76, 154, 255);
 
         // 组内排序 / 拖出到桌面状态
         private bool pressDown;
@@ -469,15 +475,18 @@ namespace TileDesk
         {
             if (performanceMode)
             {
-                blurBgImg.Source = null;
                 focusBlurImg.Source = null;
-                blurClipCanvas.Visibility = Visibility.Collapsed;
-                glassTint.Visibility = Visibility.Collapsed;
                 scrimBlurHost.Visibility = Visibility.Collapsed;
                 scrimDimHost.Visibility = Visibility.Visible;
+                // 性能模式分组弹窗使用打开瞬间的局部屏幕采样轻模糊底图 + 柔暗玻璃层：
+                // 彻底避免新增 BackdropHostWindow 与底层卡片重叠产生 DWM 黑块，同时优雅柔化遮蔽底层卡片。
+                glassTint.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(148, 18, 21, 28));
+                glassTint.Visibility = Visibility.Visible;
+                blurClipCanvas.Visibility = blurBgImg.Source != null ? Visibility.Visible : Visibility.Collapsed;
                 return;
             }
 
+            glassTint.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(136, 20, 23, 30));
             blurClipCanvas.Visibility = Visibility.Visible;
             glassTint.Visibility = Visibility.Visible;
             scrimBlurHost.Visibility = Visibility.Visible;
@@ -531,6 +540,8 @@ namespace TileDesk
             }
 
             group = groupEntry;
+            panelAccent = accent;
+            gamepadFocusIdx = -1;
             springLoadedMode = springLoaded;
             externalInsertIdx = -1;
             lastDropSlotIdx = -1;
@@ -579,6 +590,8 @@ namespace TileDesk
             blurClipCanvas.Height = panelH;
             Canvas.SetLeft(panelRoot, panelLeft);
             Canvas.SetTop(panelRoot, panelTop);
+            if (performanceMode)
+                CapturePerfPanelBlurSnapshot();
             SyncBlurTexture(blurSource, focusBlurSource, wallDipW, wallDipH, winLeftDip, winTopDip);
 
             double dstCx = panelLeft + panelW * 0.5;
@@ -749,7 +762,13 @@ namespace TileDesk
             springLoadedMode = false;
             externalInsertIdx = -1;
             lastDropSlotIdx = -1;
+            gamepadFocusIdx = -1;
             rootOverlay.Visibility = Visibility.Collapsed;
+            if (performanceMode)
+            {
+                blurBgImg.Source = null;
+                blurClipCanvas.Visibility = Visibility.Collapsed;
+            }
 
             try
             {
@@ -765,6 +784,189 @@ namespace TileDesk
             setSourceCardVisible = null;
             OnMaskDirty?.Invoke();
             wall.OnGroupOverlayClosed();
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int cx, int cy);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr ho);
+        [DllImport("gdi32.dll")]
+        private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+        [DllImport("gdi32.dll")]
+        private static extern bool StretchBlt(
+            IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
+            IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
+        [DllImport("gdi32.dll")]
+        private static extern int GetDIBits(
+            IntPtr hdc, IntPtr hbm, uint start, uint cLines,
+            byte[] lpvBits, ref BITMAPINFO lpbmi, uint usage);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader;
+            public uint bmiColors;
+        }
+
+        /// <summary>
+        /// 仅在性能模式打开分组的一瞬间采集弹窗覆盖区域的 1/4 缩略快照并执行极速盒式模糊（~1ms，关闭即释放），
+        /// 既完美柔化底层壁纸与卡片，又 100% 消除 DWM 双层 DesktopAcrylic 重叠黑块。
+        /// </summary>
+        private void CapturePerfPanelBlurSnapshot()
+        {
+            blurBgImg.Source = null;
+            if (!Native.GetWindowRect(wallHwnd, out RECT winRc)) return;
+            double sc = Native.GetWindowScale(wallHwnd);
+            int srcX = winRc.Left + (int)Math.Round(panelLeft * sc);
+            int srcY = winRc.Top + (int)Math.Round(panelTop * sc);
+            int srcW = Math.Max(16, (int)Math.Round(panelW * sc));
+            int srcH = Math.Max(16, (int)Math.Round(panelH * sc));
+            int dstW = Math.Clamp(srcW / 4, 24, 180);
+            int dstH = Math.Clamp(srcH / 4, 24, 160);
+
+            IntPtr scrDc = IntPtr.Zero, memDc = IntPtr.Zero, hBmp = IntPtr.Zero, oldObj = IntPtr.Zero;
+            try
+            {
+                scrDc = GetDC(IntPtr.Zero);
+                if (scrDc == IntPtr.Zero) return;
+                memDc = CreateCompatibleDC(scrDc);
+                if (memDc == IntPtr.Zero) return;
+                hBmp = CreateCompatibleBitmap(scrDc, dstW, dstH);
+                if (hBmp == IntPtr.Zero) return;
+                oldObj = SelectObject(memDc, hBmp);
+
+                SetStretchBltMode(memDc, 4); // HALFTONE
+                if (!StretchBlt(memDc, 0, 0, dstW, dstH, scrDc, srcX, srcY, srcW, srcH, 0x00CC0020)) return;
+
+                // MSDN 约束：调用 GetDIBits 前必须先将 HBITMAP 从 DC 中取消选中
+                SelectObject(memDc, oldObj);
+                oldObj = IntPtr.Zero;
+
+                byte[] bgra = new byte[dstW * dstH * 4];
+                var bmi = new BITMAPINFO
+                {
+                    bmiHeader = new BITMAPINFOHEADER
+                    {
+                        biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                        biWidth = dstW,
+                        biHeight = -dstH, // top-down
+                        biPlanes = 1,
+                        biBitCount = 32,
+                        biCompression = 0
+                    }
+                };
+                if (GetDIBits(memDc, hBmp, 0, (uint)dstH, bgra, ref bmi, 0) == 0) return;
+
+                // 强制 Alpha=255 并执行 2 遍 3px 半径快速分离盒式模糊，呈现出细腻均匀的亚克力柔雾
+                for (int i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
+                BoxBlurBgra(bgra, dstW, dstH, radius: 4, passes: 2);
+
+                var wb = new WriteableBitmap(dstW, dstH);
+                using (Stream st = wb.PixelBuffer.AsStream())
+                    st.Write(bgra, 0, bgra.Length);
+
+                blurBgImg.Width = panelW;
+                blurBgImg.Height = panelH;
+                blurBgShift.X = 0;
+                blurBgShift.Y = 0;
+                blurBgImg.Source = wb;
+            }
+            catch { blurBgImg.Source = null; }
+            finally
+            {
+                if (memDc != IntPtr.Zero && oldObj != IntPtr.Zero) SelectObject(memDc, oldObj);
+                if (hBmp != IntPtr.Zero) DeleteObject(hBmp);
+                if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                if (scrDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, scrDc);
+            }
+        }
+
+        private static void BoxBlurBgra(byte[] buf, int w, int h, int radius, int passes)
+        {
+            byte[] tmp = new byte[buf.Length];
+            int div = radius * 2 + 1;
+            for (int p = 0; p < passes; p++)
+            {
+                // 水平方向
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * w * 4;
+                    int sb = 0, sg = 0, sr = 0;
+                    for (int k = -radius; k <= radius; k++)
+                    {
+                        int xk = Math.Clamp(k, 0, w - 1);
+                        int o = row + xk * 4;
+                        sb += buf[o]; sg += buf[o + 1]; sr += buf[o + 2];
+                    }
+                    for (int x = 0; x < w; x++)
+                    {
+                        int o = row + x * 4;
+                        tmp[o] = (byte)(sb / div);
+                        tmp[o + 1] = (byte)(sg / div);
+                        tmp[o + 2] = (byte)(sr / div);
+                        tmp[o + 3] = 255;
+
+                        int xAdd = Math.Clamp(x + radius + 1, 0, w - 1);
+                        int xRem = Math.Clamp(x - radius, 0, w - 1);
+                        int oA = row + xAdd * 4, oR = row + xRem * 4;
+                        sb += buf[oA] - buf[oR];
+                        sg += buf[oA + 1] - buf[oR + 1];
+                        sr += buf[oA + 2] - buf[oR + 2];
+                    }
+                }
+                // 垂直方向
+                for (int x = 0; x < w; x++)
+                {
+                    int sb = 0, sg = 0, sr = 0;
+                    for (int k = -radius; k <= radius; k++)
+                    {
+                        int yk = Math.Clamp(k, 0, h - 1);
+                        int o = (yk * w + x) * 4;
+                        sb += tmp[o]; sg += tmp[o + 1]; sr += tmp[o + 2];
+                    }
+                    for (int y = 0; y < h; y++)
+                    {
+                        int o = (y * w + x) * 4;
+                        buf[o] = (byte)(sb / div);
+                        buf[o + 1] = (byte)(sg / div);
+                        buf[o + 2] = (byte)(sr / div);
+                        buf[o + 3] = 255;
+
+                        int yAdd = Math.Clamp(y + radius + 1, 0, h - 1);
+                        int yRem = Math.Clamp(y - radius, 0, h - 1);
+                        int oA = (yAdd * w + x) * 4, oR = (yRem * w + x) * 4;
+                        sb += tmp[oA] - tmp[oR];
+                        sg += tmp[oA + 1] - tmp[oR + 1];
+                        sr += tmp[oA + 2] - tmp[oR + 2];
+                    }
+                }
+            }
         }
 
         public void RefreshGroup(TileEntry updated)
@@ -789,6 +991,118 @@ namespace TileDesk
 
         public bool IsPointInSafeZone(int screenX, int screenY, double marginDip = 40)
             => isOpen && !isClosing && IsScreenPointInPanel(screenX, screenY, marginDip);
+
+        // ================================================================
+        //  掌机 / Xbox 手柄组内导航
+        // ================================================================
+
+        public void MoveGamepadFocus(int dx, int dy)
+        {
+            if (!isOpen || isClosing || memberCards.Count == 0) return;
+            int count = memberCards.Count;
+            int cols = Math.Max(1, gridCols);
+            int next;
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= count)
+            {
+                next = 0;
+            }
+            else
+            {
+                int curCol = gamepadFocusIdx % cols;
+                int curRow = gamepadFocusIdx / cols;
+                int targetCol = Math.Clamp(curCol + dx, 0, cols - 1);
+                int targetRow = Math.Max(0, curRow + dy);
+                next = targetRow * cols + targetCol;
+                if (next >= count)
+                {
+                    if (dx > 0) next = Math.Min(count - 1, gamepadFocusIdx + 1);
+                    else if (dx < 0) next = Math.Max(0, gamepadFocusIdx - 1);
+                    else next = count - 1;
+                }
+            }
+            SetGamepadFocusIndex(next);
+        }
+
+        private void SetGamepadFocusIndex(int nextIdx)
+        {
+            if (gamepadFocusIdx >= 0 && gamepadFocusIdx < memberCards.Count)
+            {
+                var prev = memberCards[gamepadFocusIdx];
+                prev.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(30, 255, 255, 255));
+                prev.BorderThickness = new Thickness(1);
+                TileCardFactory.AnimateSpringScale(prev, 1.0f, 0f);
+            }
+            gamepadFocusIdx = (nextIdx >= 0 && nextIdx < memberCards.Count) ? nextIdx : -1;
+            if (gamepadFocusIdx >= 0)
+            {
+                var cur = memberCards[gamepadFocusIdx];
+                cur.BorderBrush = new SolidColorBrush(Colors.White);
+                cur.BorderThickness = new Thickness(2.2);
+                TileCardFactory.AnimateSpringScale(cur, 1.055f, -2f);
+
+                int row = gamepadFocusIdx / Math.Max(1, gridCols);
+                double topY = PadXY + row * StepY;
+                double botY = topY + CardH + PadXY;
+                double curOff = itemsScroller.VerticalOffset;
+                double vh = itemsScroller.ViewportHeight > 40 ? itemsScroller.ViewportHeight : 420;
+                if (topY < curOff) itemsScroller.ChangeView(null, Math.Max(0, topY - 8), null, false);
+                else if (botY > curOff + vh) itemsScroller.ChangeView(null, Math.Max(0, botY - vh + 8), null, false);
+            }
+        }
+
+        public bool ActivateGamepadFocus()
+        {
+            var list = group?.GroupMembers;
+            if (!isOpen || isClosing || list == null || list.Count == 0) return false;
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= list.Count)
+            {
+                SetGamepadFocusIndex(0);
+                return false;
+            }
+            string path = list[gamepadFocusIdx]?.Path;
+            Close();
+            if (!string.IsNullOrEmpty(path)) Native.OpenFileOrFolder(path);
+            return true;
+        }
+
+        public System.Drawing.Rectangle GetPanelScreenRect()
+        {
+            if (!isOpen || isClosing || !Native.GetWindowRect(wallHwnd, out RECT wr))
+                return System.Drawing.Rectangle.Empty;
+            double sc = Native.GetWindowScale(wallHwnd);
+            return new System.Drawing.Rectangle(
+                wr.Left + (int)Math.Round(panelLeft * sc),
+                wr.Top + (int)Math.Round(panelTop * sc),
+                Math.Max(100, (int)Math.Round(panelW * sc)),
+                Math.Max(80, (int)Math.Round(panelH * sc)));
+        }
+
+        public void OpenGamepadContextMenu()
+        {
+            var list = group?.GroupMembers;
+            if (!isOpen || isClosing || list == null || list.Count == 0) return;
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= list.Count) SetGamepadFocusIndex(0);
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= list.Count) return;
+
+            TileEntry m = list[gamepadFocusIdx];
+            if (!Native.GetWindowRect(wallHwnd, out RECT winRc)) return;
+            double sc = Native.GetWindowScale(wallHwnd);
+            int c = gamepadFocusIdx % Math.Max(1, gridCols);
+            int r = gamepadFocusIdx / Math.Max(1, gridCols);
+            double dipX = panelLeft + 16 + PadXY + c * StepX + CardW * 0.5;
+            double dipY = panelTop + 56 + PadXY + r * StepY - itemsScroller.VerticalOffset + CardH * 0.5;
+            int scrX = winRc.Left + (int)Math.Round(dipX * sc);
+            int scrY = winRc.Top + (int)Math.Round(dipY * sc);
+            suppressDismiss = true;
+            AcrylicMenuWindow.ShowAt(scrX, scrY, BuildMemberMenuItems(m), () => suppressDismiss = false, selectFirst: true);
+        }
+
+        public void ScrollByGamepad(double deltaY)
+        {
+            if (!isOpen || isClosing) return;
+            double target = Math.Clamp(itemsScroller.VerticalOffset + deltaY, 0, Math.Max(0, itemsScroller.ScrollableHeight));
+            itemsScroller.ChangeView(null, target, null, true);
+        }
 
         /// <summary>外部卡片拖入分组中：实时计算目标插入位并驱动组内卡片 120Hz 弹簧退让。</summary>
         public void UpdateExternalDropHover(int screenX, int screenY, out bool insidePopup, out int insertIdx)
@@ -863,6 +1177,7 @@ namespace TileDesk
             itemsCanvas.Children.Clear();
             memberCards.Clear();
             lastDropSlotIdx = -1;
+            gamepadFocusIdx = -1;
             memberDropSlot.Visibility = Visibility.Collapsed;
 
             var list = group?.GroupMembers ?? new List<TileEntry>();

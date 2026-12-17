@@ -47,6 +47,8 @@ namespace TileDesk
         private bool trackingPull;
         private bool pullFiredThisGesture;
         private POINT pullStartPt;
+        private bool cachedFsBlocked;
+        private long lastFsCheckMs;
 
         public Action<ScreenEdge> OnPullOpenRequested;
         public Func<bool> IsChatVisibleFunc;
@@ -375,20 +377,24 @@ namespace TileDesk
 
         private bool IsFullscreenAppBlocking()
         {
+            long now = Environment.TickCount64;
+            if (now - lastFsCheckMs < 320) return cachedFsBlocked;
+            lastFsCheckMs = now;
             try
             {
                 IntPtr fg = GetForegroundWindow();
-                if (fg == IntPtr.Zero || !IsWindowVisible(fg)) return false;
+                if (fg == IntPtr.Zero || !IsWindowVisible(fg)) { cachedFsBlocked = false; return false; }
                 GetWindowThreadProcessId(fg, out uint pid);
-                if (pid == (uint)Environment.ProcessId) return false;
+                if (pid == (uint)Environment.ProcessId) { cachedFsBlocked = false; return false; }
                 foreach (IntPtr sh in Native.FindDesktopShellWindows())
-                    if (sh == fg) return false;
-                if (!Native.GetWindowRect(fg, out RECT rc)) return false;
+                    if (sh == fg) { cachedFsBlocked = false; return false; }
+                if (!Native.GetWindowRect(fg, out RECT rc)) { cachedFsBlocked = false; return false; }
                 Rectangle scr = Native.PrimaryScreenBounds();
-                return rc.Left <= scr.Left + 2 && rc.Top <= scr.Top + 2 &&
-                       rc.Right >= scr.Right - 2 && rc.Bottom >= scr.Bottom - 2;
+                cachedFsBlocked = rc.Left <= scr.Left + 2 && rc.Top <= scr.Top + 2 &&
+                                  rc.Right >= scr.Right - 2 && rc.Bottom >= scr.Bottom - 2;
+                return cachedFsBlocked;
             }
-            catch { return false; }
+            catch { cachedFsBlocked = false; return false; }
         }
 
         private static float MoveToward(float cur, float target, float maxDelta)

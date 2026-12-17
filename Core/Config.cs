@@ -64,6 +64,8 @@ namespace TileDesk
         public bool autoArrange { get; set; } = false;
         public bool showLabels { get; set; } = false;
         public bool labelsOnHover { get; set; } = true;
+        public bool useModernSvgSystemIcons { get; set; } = false;
+        public Dictionary<string, string> customSvgIcons { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public double uiScale { get; set; } = 0;
 
         public double cardOpacity { get; set; } = 1.0;
@@ -85,6 +87,7 @@ namespace TileDesk
         public string accentColor { get; set; } = "#4C9AFF";
 
         public bool fluentMotion { get; set; } = true;
+        public bool enableGamepadNav { get; set; } = true;
         public bool hoverSpecular { get; set; } = true;
         public bool entranceStagger { get; set; } = true;
         public bool downloadSteamArt { get; set; } = true;
@@ -116,7 +119,7 @@ namespace TileDesk
             spectrumOffsetX = d.spectrumOffsetX; spectrumOffsetY = d.spectrumOffsetY;
             showDeskInfo = d.showDeskInfo; deskInfoGlass = d.deskInfoGlass; showWeatherHakimi = d.showWeatherHakimi; bottomLift = d.bottomLift;
             immersiveTaskbar = d.immersiveTaskbar; topTaskbarGuard = d.topTaskbarGuard; taskbarMaxStyle = d.taskbarMaxStyle; taskbarMaxOpacity = d.taskbarMaxOpacity;
-            showLabels = d.showLabels; labelsOnHover = d.labelsOnHover;
+            showLabels = d.showLabels; labelsOnHover = d.labelsOnHover; useModernSvgSystemIcons = d.useModernSvgSystemIcons;
             cardOpacity = d.cardOpacity; coverOpacity = d.coverOpacity;
             wallBackdropMode = d.wallBackdropMode;
             acrylicTintOpacity = d.acrylicTintOpacity; acrylicLuminosity = d.acrylicLuminosity; acrylicBrightness = d.acrylicBrightness;
@@ -198,6 +201,10 @@ namespace TileDesk
             order ??= new List<string>();
             positions ??= new List<string>();
             groups ??= new List<TileGroupConfig>();
+            if (customSvgIcons == null)
+                customSvgIcons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            else if (!ReferenceEquals(customSvgIcons.Comparer, StringComparer.OrdinalIgnoreCase))
+                customSvgIcons = new Dictionary<string, string>(customSvgIcons, StringComparer.OrdinalIgnoreCase);
         }
 
         public void Save()

@@ -249,13 +249,21 @@ namespace TileDesk
 
             if (!IsNativeBlurEnabled)
             {
-                HideAll();
+                ReleasePool();
                 return;
             }
 
             bool darkMode = tintV <= 155;
             for (int i = 0; i < pool.Count; i++)
                 pool[i].ApplyMaterial(luminosity, tintV, darkMode);
+        }
+
+        private void ReleasePool()
+        {
+            if (pool.Count == 0) return;
+            for (int i = 0; i < pool.Count; i++)
+                try { pool[i].SafeClose(); } catch { }
+            pool.Clear();
         }
 
         public void HideAll()
@@ -419,6 +427,7 @@ namespace TileDesk
             var handle = new AcrylicBackdropHandle { hostWindow = window };
             if (!DesktopAcrylicController.IsSupported()) return handle;
 
+            DesktopAcrylicController ctrl = null;
             try
             {
                 var cfg = new SystemBackdropConfiguration
@@ -427,7 +436,7 @@ namespace TileDesk
                     Theme = tintR > 155 ? SystemBackdropTheme.Light : SystemBackdropTheme.Dark
                 };
 
-                var ctrl = new DesktopAcrylicController
+                ctrl = new DesktopAcrylicController
                 {
                     Kind = kind,
                     TintColor = Windows.UI.Color.FromArgb(255, tintR, tintG, tintB),
@@ -445,6 +454,7 @@ namespace TileDesk
             }
             catch (Exception ex)
             {
+                try { ctrl?.Dispose(); } catch { }
                 Config.LogEvent("挂载 DesktopAcrylicController 失败: " + ex.Message);
             }
             return handle;

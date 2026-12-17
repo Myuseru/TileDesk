@@ -44,6 +44,12 @@ namespace TileDesk
         private readonly IntPtr hwnd;
         private readonly AcrylicBackdropHandle backdrop;
         private readonly DispatcherTimer dismissTimer;
+        private readonly List<(Grid Row, Action OnClick)> actionRows = new List<(Grid, Action)>();
+        private readonly SolidColorBrush hoverRowBg = new SolidColorBrush(Windows.UI.Color.FromArgb(30, 255, 255, 255));
+        private readonly SolidColorBrush focusRowBg = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 255, 255, 255));
+        private readonly SolidColorBrush focusRowBorder = new SolidColorBrush(Colors.White);
+        private readonly SolidColorBrush transparentBrush = new SolidColorBrush(Colors.Transparent);
+        private int selectedIdx = -1;
         private readonly long openedTick;
         private bool prevAnyMouseDown;
         private bool closing;
@@ -58,15 +64,78 @@ namespace TileDesk
             }
         }
 
+        public static bool IsOpen => activeMenu != null && !activeMenu.closing;
+        public static IntPtr ActiveHwnd => activeMenu?.hwnd ?? IntPtr.Zero;
+
+        public static System.Drawing.Rectangle GetActiveScreenRect()
+        {
+            var m = activeMenu;
+            if (m != null && Native.GetWindowRect(m.hwnd, out RECT rc))
+                return new System.Drawing.Rectangle(rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top);
+            return System.Drawing.Rectangle.Empty;
+        }
+
+        public static void MoveGamepadSelection(int dy)
+        {
+            var m = activeMenu;
+            if (m == null || m.closing || m.actionRows.Count == 0) return;
+            int n = m.actionRows.Count;
+            int next;
+            if (m.selectedIdx < 0) next = dy >= 0 ? 0 : n - 1;
+            else next = (m.selectedIdx + (dy >= 0 ? 1 : -1) + n) % n;
+            m.SetSelectedIndex(next);
+        }
+
+        public static void ConfirmGamepadSelection()
+        {
+            var m = activeMenu;
+            if (m == null || m.closing || m.actionRows.Count == 0) return;
+            if (m.selectedIdx < 0 || m.selectedIdx >= m.actionRows.Count)
+            {
+                m.SetSelectedIndex(0);
+                return;
+            }
+            var act = m.actionRows[m.selectedIdx].OnClick;
+            m.SafeClose();
+            try { act?.Invoke(); } catch { }
+        }
+
+        private void SetSelectedIndex(int idx)
+        {
+            if (selectedIdx >= 0 && selectedIdx < actionRows.Count)
+            {
+                var prev = actionRows[selectedIdx].Row;
+                prev.Background = transparentBrush;
+                prev.BorderBrush = transparentBrush;
+                prev.BorderThickness = new Thickness(0);
+            }
+            selectedIdx = (idx >= 0 && idx < actionRows.Count) ? idx : -1;
+            if (selectedIdx >= 0)
+            {
+                var cur = actionRows[selectedIdx].Row;
+                cur.Background = focusRowBg;
+                cur.BorderBrush = focusRowBorder;
+                cur.BorderThickness = new Thickness(1.8);
+            }
+        }
+
         public static void ShowAtCursor(List<AcrylicMenuItem> items, Action onClosed = null)
         {
             if (items == null || items.Count == 0) return;
-            CloseActive();
             Native.GetCursorPos(out POINT pt);
-            var win = new AcrylicMenuWindow(items, pt.X, pt.Y, onClosed);
+            ShowAt(pt.X, pt.Y, items, onClosed, selectFirst: false);
+        }
+
+        public static void ShowAt(int screenX, int screenY, List<AcrylicMenuItem> items, Action onClosed = null, bool selectFirst = false)
+        {
+            if (items == null || items.Count == 0) return;
+            CloseActive();
+            var win = new AcrylicMenuWindow(items, screenX, screenY, onClosed);
             activeMenu = win;
+            if (selectFirst && win.actionRows.Count > 0) win.SetSelectedIndex(0);
             win.Activate();
-            Native.SetForegroundWindow(win.hwnd);
+            Native.ActivatePopupWindow(win.hwnd);
+            win.DispatcherQueue.TryEnqueue(() => { if (ReferenceEquals(activeMenu, win)) Native.ActivatePopupWindow(win.hwnd); });
         }
 
         private AcrylicMenuWindow(List<AcrylicMenuItem> items, int screenX, int screenY, Action onClosed)
@@ -156,10 +225,17 @@ namespace TileDesk
 
                 if (it.IsEnabled)
                 {
-                    var hoverBg = new SolidColorBrush(Windows.UI.Color.FromArgb(22, 255, 255, 255));
-                    var normalBg = new SolidColorBrush(Colors.Transparent);
-                    row.PointerEntered += (s, e) => row.Background = hoverBg;
-                    row.PointerExited += (s, e) => row.Background = normalBg;
+                    int rowIdx = actionRows.Count;
+                    actionRows.Add((row, it.OnClick));
+                    row.PointerEntered += (s, e) =>
+                    {
+                        if (selectedIdx >= 0 && selectedIdx != rowIdx) SetSelectedIndex(-1);
+                        if (selectedIdx != rowIdx) row.Background = hoverRowBg;
+                    };
+                    row.PointerExited += (s, e) =>
+                    {
+                        if (selectedIdx != rowIdx) row.Background = transparentBrush;
+                    };
                     row.PointerPressed += (s, e) =>
                     {
                         if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed) return;
@@ -269,6 +345,7 @@ namespace TileDesk
         {
             if (closing) return;
             closing = true;
+            if (ReferenceEquals(activeMenu, this)) activeMenu = null;
             dismissTimer?.Stop();
             try { Close(); } catch { }
         }

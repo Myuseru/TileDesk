@@ -71,6 +71,9 @@ namespace TileDesk
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, IntPtr title);
 
+        [DllImport("user32.dll", EntryPoint = "FindWindowExW", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowExStr(IntPtr parent, IntPtr after, string cls, string title);
+
         [DllImport("user32.dll")]
         private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
 
@@ -148,6 +151,16 @@ namespace TileDesk
 
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         private static readonly Dictionary<uint, string> ProcNameCache = new Dictionary<uint, string>();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool CloseDesktop(IntPtr hDesktop);
+
+        private const uint WM_APP_SET_THEME = 0x8000 + 0x42;
+        private static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
+        private const string TapMsgWindowTitle = "TileDeskV5TapMsgHost";
 
         private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         private const int DWMWA_CLOAKED = 14;
@@ -278,7 +291,14 @@ namespace TileDesk
         private EventWaitHandle tapRestoredEvent;
         private uint injectedExplorerPid;
         private long nextTapRetryMs;
+        private int tapRetryCount;
         private long nextHousekeepMs;
+        private long secureDesktopCooldownUntilMs;
+        private long lastSysThemeCheckMs;
+        private bool hasSysThemeBaseline;
+        private bool sysTaskbarUsesLightTheme;
+        private int currentTapThemeMode = -1; // -1=未同步, 0=Default(跟随系统), 1=Light(黑字), 2=Dark(白字)
+        private bool tapThemeSupported;
         private bool tapInjecting;
         private bool active;
         private bool disposed;
@@ -303,7 +323,130 @@ namespace TileDesk
 
         public static bool IsExternalTranslucentTBRunning()
         {
-            try { return System.Diagnostics.Process.GetProcessesByName("TranslucentTB").Length > 0; }
+            try
+            {
+                var procs = System.Diagnostics.Process.GetProcessesByName("TranslucentTB");
+                bool found = procs.Length > 0;
+                for (int i = 0; i < procs.Length; i++)
+                    try { procs[i].Dispose(); } catch { }
+                return found;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 检测是否处于 Windows UAC / 锁屏安全桌面（Secure Desktop）：普通用户进程 OpenInputDesktop 返回 0，
+        /// 立刻冻结任务栏采样、DWM 保活与 Z 序调整，彻底根除 UAC 弹出时的怪异变黑与闪屏！
+        /// </summary>
+        private static bool IsSecureDesktopActive()
+        {
+            try
+            {
+                IntPtr hDesk = OpenInputDesktop(0, false, 0);
+                if (hDesk == IntPtr.Zero) return true;
+                CloseDesktop(hDesk);
+                return false;
+            }
+            catch { return false; }
+        }
+
+        private bool IsSystemTaskbarLightTheme(out bool changed)
+        {
+            changed = false;
+            long now = Environment.TickCount64;
+            if (hasSysThemeBaseline && now - lastSysThemeCheckMs < 400) return sysTaskbarUsesLightTheme;
+            lastSysThemeCheckMs = now;
+            bool latest = sysTaskbarUsesLightTheme;
+            try
+            {
+                using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+                if (k != null)
+                {
+                    object v = k.GetValue("SystemUsesLightTheme");
+                    latest = v is int iv ? (iv != 0) : (v != null && v.ToString() == "1");
+                }
+            }
+            catch { }
+            if (hasSysThemeBaseline && latest != sysTaskbarUsesLightTheme)
+                changed = true;
+            hasSysThemeBaseline = true;
+            sysTaskbarUsesLightTheme = latest;
+            return sysTaskbarUsesLightTheme;
+        }
+
+        /// <summary>根据任务栏背后实际采样色带亮度与 Windows 系统主题自动切换任务栏黑/白字（滞回防抖）。</summary>
+        private void SyncTaskbarForegroundContrast(byte[] stripRgb, bool isDesktopClear)
+        {
+            if (stripRgb == null || stripRgb.Length < 3) return;
+            float luma = ComputeStripLuma(stripRgb);
+            bool sysLight = IsSystemTaskbarLightTheme(out bool sysChanged);
+            if (sysChanged)
+            {
+                currentTapThemeMode = -1;
+                tapThemeSupported = true;
+            }
+
+            // 当前生效的文字主题极性：true=黑字(Light)，false=白字(Dark)
+            bool curIsLightTheme = currentTapThemeMode == 1 || ((currentTapThemeMode == 0 || currentTapThemeMode < 0) && sysLight);
+            // 滞回防抖（对齐 WCAG 对比度平衡点）：白字态 >= 0.52 切黑字，黑字态 <= 0.42 切白字
+            bool wantLightTheme = curIsLightTheme ? (luma > 0.42f) : (luma >= 0.52f);
+
+            // 铁律：期望极性与系统原生主题一致时发送 0 (ClearProperty 回归系统默认)，
+            // 确保任务栏图标、托盘收纳按钮与弹出托盘 100% 跟随原生浅/深色主题；
+            // 仅当背景亮度与系统主题反差冲突时（如浅色系统配深色壁纸、或深色系统配浅色壁纸），才覆写 RequestedTheme！
+            int targetMode = (wantLightTheme == sysLight) ? 0 : (wantLightTheme ? 1 : 2);
+
+            if (injectedExplorerPid != 0)
+            {
+                if (targetMode != currentTapThemeMode || !tapThemeSupported)
+                {
+                    if (TrySendTapTheme(targetMode))
+                    {
+                        currentTapThemeMode = targetMode;
+                        tapThemeSupported = true;
+                        return;
+                    }
+                    tapThemeSupported = false;
+                }
+            }
+        }
+
+        private static float ComputeStripLuma(byte[] stripRgb)
+        {
+            int zones = stripRgb.Length / 3;
+            if (zones <= 0) return 0f;
+            // 侧重采样任务栏中部图标区与右侧时钟托盘区（文字/单色图标密集区域）
+            double sum = 0, wSum = 0;
+            for (int z = 0; z < zones; z++)
+            {
+                int o = z * 3;
+                float l = (stripRgb[o] * 0.299f + stripRgb[o + 1] * 0.587f + stripRgb[o + 2] * 0.114f) / 255f;
+                float w = (z >= zones * 0.20 && z <= zones * 0.96) ? 1.5f : 0.7f;
+                sum += l * w;
+                wSum += w;
+            }
+            return (float)(sum / Math.Max(0.01, wSum));
+        }
+
+        private static bool TrySendTapTheme(int themeMode)
+        {
+            try
+            {
+                bool anyOk = false;
+                IntPtr after = IntPtr.Zero;
+                for (int i = 0; i < 8; i++)
+                {
+                    IntPtr msgHwnd = FindWindowExStr(HWND_MESSAGE, after, "STATIC", TapMsgWindowTitle);
+                    if (msgHwnd == IntPtr.Zero) break;
+                    after = msgHwnd;
+                    if (SendMessageTimeoutW(msgHwnd, WM_APP_SET_THEME, new IntPtr(themeMode), null, 0x0002, 500, out IntPtr res) != IntPtr.Zero &&
+                        res != IntPtr.Zero)
+                    {
+                        anyOk = true;
+                    }
+                }
+                return anyOk;
+            }
             catch { return false; }
         }
 
@@ -353,6 +496,10 @@ namespace TileDesk
             }
             catch { }
 
+            tapRetryCount = 0;
+            nextTapRetryMs = 0;
+            currentTapThemeMode = -1;
+            tapThemeSupported = false;
             InstallWinEventHooks();
             DiscoverTaskbars();
             EnsureXamlTapInjected();
@@ -378,6 +525,8 @@ namespace TileDesk
             }
             catch { }
             injectedExplorerPid = 0;
+            currentTapThemeMode = -1;
+            tapThemeSupported = false;
 
             foreach (var b in bars.Values)
             {
@@ -447,7 +596,7 @@ namespace TileDesk
         private void EnsureXamlTapInjected()
         {
             if (!active || disposed || tapInjecting) return;
-            if (Environment.TickCount64 < nextTapRetryMs) return;
+            if (tapRetryCount >= 3 || Environment.TickCount64 < nextTapRetryMs) return;
 
             IntPtr primary = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", IntPtr.Zero);
             if (primary == IntPtr.Zero) return;
@@ -457,7 +606,8 @@ namespace TileDesk
             string tapDll = StageTapDllForExplorer();
             if (string.IsNullOrEmpty(tapDll) || !File.Exists(tapDll))
             {
-                nextTapRetryMs = Environment.TickCount64 + 10000;
+                tapRetryCount++;
+                nextTapRetryMs = Environment.TickCount64 + 15000 * tapRetryCount;
                 return;
             }
 
@@ -470,38 +620,64 @@ namespace TileDesk
                     Guid clsid = TapClsid;
                     bool anyReady = false;
 
-                    for (int i = 1; i <= 16; i++)
+                    // 顺序探测（单后台线程池任务内串行执行，避免循环创建最多 16 个原生 OS 线程引发句柄泄漏！）
+                    for (int i = 1; i <= 8; i++)
                     {
+                        if (disposed || !active) return;
                         try { tapReadyEvent?.Reset(); } catch { }
                         string conn = $"VisualDiagConnection{i}";
-                        int hr = -1;
-                        var t = new Thread(() =>
-                        {
-                            hr = InitializeXamlDiagnosticsEx(conn, pid, null, tapDll, ref clsid, null);
-                        }) { IsBackground = true };
-                        t.Start();
-                        t.Join(4000);
+                        int hr = InitializeXamlDiagnosticsEx(conn, pid, null, tapDll, ref clsid, null);
 
                         if (hr == 0)
                         {
+                            if (disposed || !active)
+                            {
+                                try { tapStopEvent?.Set(); } catch { }
+                                return;
+                            }
                             bool ready = tapReadyEvent != null && tapReadyEvent.WaitOne(2500);
+                            if (disposed || !active)
+                            {
+                                try { tapStopEvent?.Set(); } catch { }
+                                return;
+                            }
                             if (ready)
                             {
                                 anyReady = true;
                                 if (tapHitEvent != null && tapHitEvent.WaitOne(500))
                                 {
+                                    if (disposed || !active)
+                                    {
+                                        try { tapStopEvent?.Set(); } catch { }
+                                        return;
+                                    }
                                     injectedExplorerPid = pid;
+                                    tapRetryCount = 0;
+                                    currentTapThemeMode = -1;
                                     Config.LogEvent($"Win11 任务栏 XAML TAP 全透明生效 (PID={pid}, Conn={i})");
+                                    uiQueue.TryEnqueue(() => { if (!disposed && active) EvaluateStates(forceSample: true); });
                                     return;
                                 }
                             }
                         }
                     }
 
-                    if (anyReady) injectedExplorerPid = pid;
-                    else nextTapRetryMs = Environment.TickCount64 + 15000;
+                    if (anyReady)
+                    {
+                        injectedExplorerPid = pid;
+                        tapRetryCount = 0;
+                    }
+                    else
+                    {
+                        tapRetryCount++;
+                        nextTapRetryMs = Environment.TickCount64 + 15000 * tapRetryCount;
+                    }
                 }
-                catch { nextTapRetryMs = Environment.TickCount64 + 15000; }
+                catch
+                {
+                    tapRetryCount++;
+                    nextTapRetryMs = Environment.TickCount64 + 15000 * tapRetryCount;
+                }
                 finally { tapInjecting = false; }
             });
         }
@@ -516,10 +692,11 @@ namespace TileDesk
                 IntPtr h = SetWinEventHook(min, max, IntPtr.Zero, winEventProc, 0, 0, flags);
                 if (h != IntPtr.Zero) hooks.Add(h);
             }
+            // 移除全局 EVENT_OBJECT_LOCATIONCHANGE 避免全系统控件移动消息风暴轰炸 UI 队列；
+            // 由以下 3 类低频系统事件 + 180ms scanTimer 共同驱动，响应及时且零卡顿！
             Add(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
             Add(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND);
             Add(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
-            Add(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
         }
 
         private void UninstallWinEventHooks()
@@ -617,8 +794,17 @@ namespace TileDesk
 
         private void OnScanTick(object sender, object e)
         {
-            if (disposed) return;
+            if (disposed) { scanTimer.Stop(); animTimer.Stop(); return; }
             long now = Environment.TickCount64;
+
+            // Windows UAC / 锁屏安全桌面激活期间及切回后 500ms 冷却期内完全静默，彻底根除闪屏与误染黑！
+            if (IsSecureDesktopActive())
+            {
+                secureDesktopCooldownUntilMs = now + 500;
+                return;
+            }
+            if (now < secureDesktopCooldownUntilMs) return;
+
             if (!active)
             {
                 if (cfg.topTaskbarGuard)
@@ -627,6 +813,7 @@ namespace TileDesk
                     {
                         nextHousekeepMs = now + 1200;
                         DiscoverTaskbars(applyTransparent: false);
+                        PruneDeadTopGuardEntries();
                     }
                     EnforceTopTaskbarClearance();
                 }
@@ -638,14 +825,17 @@ namespace TileDesk
                 nextHousekeepMs = now + 1200;
                 DiscoverTaskbars();
                 EnsureXamlTapInjected();
-                if (topGuardState.Count > 32)
-                {
-                    var dead = new List<IntPtr>();
-                    foreach (var k in topGuardState.Keys) if (!IsWindow(k)) dead.Add(k);
-                    foreach (var k in dead) topGuardState.Remove(k);
-                }
+                PruneDeadTopGuardEntries();
             }
             EvaluateStates(forceSample: false);
+        }
+
+        private void PruneDeadTopGuardEntries()
+        {
+            if (topGuardState.Count <= 32) return;
+            var dead = new List<IntPtr>();
+            foreach (var k in topGuardState.Keys) if (!IsWindow(k)) dead.Add(k);
+            foreach (var k in dead) topGuardState.Remove(k);
         }
 
         private void EvaluateStates(bool forceSample)
@@ -655,6 +845,21 @@ namespace TileDesk
 
             if (cfg.topTaskbarGuard)
                 EnforceTopTaskbarClearance();
+
+            // 实时感知 Windows 系统浅/深色主题切换：立刻重刷任务栏透明与前景色同步，防止卡死在旧主题
+            IsSystemTaskbarLightTheme(out bool sysThemeChanged);
+            if (sysThemeChanged)
+            {
+                currentTapThemeMode = -1;
+                tapThemeSupported = true;
+                forceSample = true;
+                foreach (var bar in bars.Values)
+                {
+                    bar.LastSampleMs = 0;
+                    if (IsWindow(bar.TaskbarHwnd))
+                        ApplyAccent(bar.TaskbarHwnd, AccentState.ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0x00000000);
+                }
+            }
 
             var maxWinByMonitor = new Dictionary<IntPtr, IntPtr>();
             Native.EnumWindows((h, lp) =>
@@ -713,13 +918,25 @@ namespace TileDesk
                     else if (!b.HasDesktopRef && b.CurProgress <= 0.004f)
                     {
                         if (TrySampleSeamStrip(b, b.DesktopRefStrip))
+                        {
                             b.HasDesktopRef = true;
+                            SyncTaskbarForegroundContrast(b.DesktopRefStrip, isDesktopClear: true);
+                        }
                     }
                     else if (b.DesktopRefSampleMs > 0 && now >= b.DesktopRefSampleMs && b.CurProgress <= 0.004f)
                     {
                         b.DesktopRefSampleMs = 0;
                         if (TrySampleSeamStrip(b, b.DesktopRefStrip))
+                        {
                             b.HasDesktopRef = true;
+                            SyncTaskbarForegroundContrast(b.DesktopRefStrip, isDesktopClear: true);
+                        }
+                    }
+                    else if (b.HasDesktopRef && b.CurProgress <= 0.004f && now - b.LastSampleMs >= 1500)
+                    {
+                        b.LastSampleMs = now;
+                        if (TrySampleSeamStrip(b, b.DesktopRefStrip))
+                            SyncTaskbarForegroundContrast(b.DesktopRefStrip, isDesktopClear: true);
                     }
                     b.WaitingWindowLand = false;
                     b.PendingResampleMs = 0;
@@ -746,6 +963,7 @@ namespace TileDesk
 
                     if (gotStrip)
                     {
+                        SyncTaskbarForegroundContrast(b.TempStrip, isDesktopClear: false);
                         CalcStripDiff(b.TempStrip, b.DstStrip, out int meanDiff, out int maxDiff);
                         if (b.CurProgress < 0.05f)
                         {
@@ -797,9 +1015,15 @@ namespace TileDesk
         private void OnAnimTick(object sender, object e)
         {
             if (!active || disposed) { animTimer.Stop(); return; }
+            long now = Environment.TickCount64;
+            if (IsSecureDesktopActive())
+            {
+                secureDesktopCooldownUntilMs = now + 500;
+                return;
+            }
+            if (now < secureDesktopCooldownUntilMs) return;
 
             bool anyMoving = false;
-            long now = Environment.TickCount64;
             foreach (var b in bars.Values)
             {
                 // 等待窗口完全最大化落位到任务栏接缝再起笔浸润（杜绝窗口半路提前浸润 & 误采壁纸成伪毛玻璃！）
@@ -859,6 +1083,7 @@ namespace TileDesk
                             UnblendStrip(b.PrevStrip, b.DesktopRefStrip, b.TargetWindowAlpha);
                         Buffer.BlockCopy(b.PrevStrip, 0, b.DstStrip, 0, b.PrevStrip.Length);
                     }
+                    SyncTaskbarForegroundContrast(b.DstStrip, isDesktopClear: false);
                     b.ColorWave = 1.0f;
                     b.LastSampleMs = now;
                     b.PendingResampleMs = 0;
@@ -1014,6 +1239,7 @@ namespace TileDesk
                         bl = cPrevB[x] + (bl - cPrevB[x]) * mix;
                     }
 
+                    // 严格保持任务栏底色与窗口真实采样色 100% 一致，不做任何阴影或亮度压暗兜底
                     float a = inkAlpha * seamGrad;
                     byte ba = (byte)Math.Clamp((int)Math.Round(a * 255f), 0, 255);
                     int o = row + x * 4;
@@ -1650,7 +1876,20 @@ namespace TileDesk
         {
             if (disposed) return;
             disposed = true;
+            animTimer.Stop();
+            scanTimer.Stop();
+            animTimer.Tick -= OnAnimTick;
+            scanTimer.Tick -= OnScanTick;
             if (active) StopAndRestore();
+            else
+            {
+                UninstallWinEventHooks();
+                foreach (var b in bars.Values)
+                    try { b.Dispose(); } catch { }
+                bars.Clear();
+            }
+            topGuardState.Clear();
+            ProcNameCache.Clear();
             try { tapHitEvent?.Dispose(); tapHitEvent = null; } catch { }
             try { tapReadyEvent?.Dispose(); tapReadyEvent = null; } catch { }
             try { tapStopEvent?.Dispose(); tapStopEvent = null; } catch { }

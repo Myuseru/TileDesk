@@ -13,14 +13,14 @@ namespace TileDesk
     /// </summary>
     internal static class TileCardFactory
     {
-        /// <summary>构建 2×3 迷你缩略图分组网格（可选排除正被拖出在手里的成员，避免重复显示）。</summary>
-        public static Grid BuildGroupMiniGrid(TileEntry group, TileEntry excludeMember = null)
+        /// <summary>构建 2×3 迷你缩略图分组网格（可选排除正被拖出在手里的成员；常显名称时底部预留专属文字区防重叠）。</summary>
+        public static Grid BuildGroupMiniGrid(TileEntry group, TileEntry excludeMember = null, double bottomReserve = 0)
         {
             var grid = new Grid
             {
-                Padding = new Thickness(9, 8, 9, 8),
+                Padding = new Thickness(9, 8, 9, 8 + Math.Max(0, bottomReserve)),
                 ColumnSpacing = 6,
-                RowSpacing = 6
+                RowSpacing = bottomReserve > 0 ? 4 : 6
             };
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });

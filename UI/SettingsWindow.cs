@@ -26,8 +26,22 @@ namespace TileDesk
         private readonly Action onPreviewChibi;
         private readonly AcrylicBackdropHandle backdrop;
         private readonly StackPanel pageHost;
+        private readonly ScrollViewer pageScroller;
         private readonly NavigationView nav;
+        public bool IsGamepadFocused => gamepadFocusIdx >= 0;
+        private sealed class GamepadSettingEntry
+        {
+            public FrameworkElement Visual;
+            public Action<bool> SetHighlighted;
+            public Action<int> OnAdjust;
+            public Action OnActivate;
+        }
+
+        private readonly System.Collections.Generic.List<GamepadSettingEntry> gamepadItems =
+            new System.Collections.Generic.List<GamepadSettingEntry>();
+        private int gamepadFocusIdx = -1;
         private string currentTag = "wall";
+        public IntPtr Hwnd { get; private set; }
 
         public SettingsWindow(Config config, Action<bool, bool> onApplyCallback, Action requestAppExit = null, string initialTag = "wall", Action<bool> openAiChat = null, Action previewChibi = null)
         {
@@ -68,13 +82,16 @@ namespace TileDesk
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
 
+            pageScroller = new ScrollViewer { Content = pageHost, UseSystemFocusVisuals = false };
+
             nav = new NavigationView
             {
                 IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed,
                 IsSettingsVisible = false,
                 OpenPaneLength = 196,
                 PaneDisplayMode = NavigationViewPaneDisplayMode.Left,
-                Content = new ScrollViewer { Content = pageHost }
+                UseSystemFocusVisuals = false,
+                Content = pageScroller
             };
 
             nav.MenuItems.Add(MakeNavItem("wall", "磁贴墙", "\uF0E2"));
@@ -96,6 +113,7 @@ namespace TileDesk
             Content = root;
 
             IntPtr hwnd = WindowNative.GetWindowHandle(this);
+            Hwnd = hwnd;
             var appWin = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(hwnd));
             string icoPath = TrayIconHost.EnsureAppIconFile();
             if (!string.IsNullOrEmpty(icoPath) && File.Exists(icoPath)) { try { appWin.SetIcon(icoPath); } catch { } }
@@ -125,11 +143,13 @@ namespace TileDesk
         }
 
         private static NavigationViewItem MakeNavItem(string tag, string label, string glyph) =>
-            new NavigationViewItem { Tag = tag, Content = label, Icon = new FontIcon { Glyph = glyph } };
+            new NavigationViewItem { Tag = tag, Content = label, Icon = new FontIcon { Glyph = glyph }, UseSystemFocusVisuals = false };
 
         private void ShowPage(string tag)
         {
             currentTag = tag;
+            gamepadItems.Clear();
+            gamepadFocusIdx = -1;
             pageHost.Children.Clear();
             switch (tag)
             {
@@ -155,7 +175,9 @@ namespace TileDesk
                     AddSection("标签与交互动效");
                     AddToggle("始终显示卡片名称", "关闭时仅在鼠标悬停卡片时显示名称", cfg.showLabels, v => { cfg.showLabels = v; Apply(false, false); });
                     AddToggle("悬停显示名称", "未常显名称时，鼠标悬停浮出标题", cfg.labelsOnHover, v => { cfg.labelsOnHover = v; Apply(false, false); });
+                    AddToggle("现代 SVG 系统图标集", "开启后将文件夹、文档、代码、影音、压缩包等系统通用图标切换为简洁双色 SVG 风格（右键任意卡片或分组也可单独挑选）", cfg.useModernSvgSystemIcons, v => { cfg.useModernSvgSystemIcons = v; Apply(false, false); });
                     AddToggle("GPU 硬件弹簧动效", "使用 Microsoft.UI.Composition 独立合成线程 120Hz+ 弹簧", cfg.fluentMotion, v => { cfg.fluentMotion = v; Apply(false, false); });
+                    AddToggle("Xbox 手柄 / 掌机桌面导航", "支持磁贴墙、分组、菜单、设置页、底部播放器、角落按钮与系统任务栏全区切换，附智能避让操作提示（游戏/应用前台自动放行）", cfg.enableGamepadNav, v => { cfg.enableGamepadNav = v; Apply(false, false); });
                     AddSlider("空闲自动淡出时间（0 = 永不淡出）", cfg.idleHideSeconds, 0, 180, 1, "秒", v => { cfg.idleHideSeconds = Math.Round(v); Apply(false, false); });
                     break;
 
@@ -176,10 +198,13 @@ namespace TileDesk
                         isPerf ? "AcrylicPerformance" : "Acrylic",
                         v =>
                         {
+                            int prevFocus = gamepadFocusIdx;
                             cfg.wallBackdropMode = v;
                             Apply(true, false);
-                            // 立即刷新当前页，只展示所选模式专属且真正生效的调节滑块
+                            // 立即刷新当前页，只展示所选模式专属且真正生效的调节滑块；若正处于手柄焦点则保持白框高亮
                             ShowPage("material");
+                            if (prevFocus >= 0 && gamepadItems.Count > 0)
+                                SetGamepadItemFocus(Math.Clamp(prevFocus, 0, gamepadItems.Count - 1));
                         });
 
                     if (!isPerf)
@@ -331,6 +356,10 @@ namespace TileDesk
                     aiBtnRow.Children.Add(openProfilesBtn);
                     aiBtnRow.Children.Add(previewChibiBtn);
                     pageHost.Children.Add(aiBtnRow);
+                    RegisterButtonRowForGamepad(
+                        (openChatBtn, () => onOpenAiChat?.Invoke(false)),
+                        (openProfilesBtn, () => onOpenAiChat?.Invoke(true)),
+                        (previewChibiBtn, () => onPreviewChibi?.Invoke()));
 
                     var aiNoteCard = MakeSettingCard();
                     aiNoteCard.Child = new TextBlock
@@ -367,7 +396,7 @@ namespace TileDesk
                     var openLog = new Button { Content = "查看日志" };
                     openLog.Click += (s, e) => Native.OpenFileOrFolder(Config.LogPath);
                     var editCfg = new Button { Content = "编辑 config.json" };
-                    editCfg.Click += (s, e) => { try { System.Diagnostics.Process.Start("notepad.exe", "\"" + Config.ConfigPath + "\""); } catch { } };
+                    editCfg.Click += (s, e) => { try { using var _ = System.Diagnostics.Process.Start("notepad.exe", "\"" + Config.ConfigPath + "\""); } catch { } };
                     var resetBtn = new Button { Content = "恢复默认外观" };
                     resetBtn.Click += (s, e) =>
                     {
@@ -380,6 +409,19 @@ namespace TileDesk
                     btnRow.Children.Add(editCfg);
                     btnRow.Children.Add(resetBtn);
                     pageHost.Children.Add(btnRow);
+                    RegisterButtonRowForGamepad(
+                        (openData, () => Native.OpenFileOrFolder(Config.DataDir)),
+                        (openLog, () => Native.OpenFileOrFolder(Config.LogPath)),
+                        (editCfg, () => { try { using var _ = System.Diagnostics.Process.Start("notepad.exe", "\"" + Config.ConfigPath + "\""); } catch { } }),
+                        (resetBtn, () =>
+                        {
+                            int prevFocus = gamepadFocusIdx;
+                            cfg.ResetVisualDefaultsKeepLayout();
+                            Apply(true, false);
+                            ShowPage(currentTag);
+                            if (prevFocus >= 0 && gamepadItems.Count > 0)
+                                SetGamepadItemFocus(Math.Clamp(prevFocus, 0, gamepadItems.Count - 1));
+                        }));
 
                     var aboutCard = MakeSettingCard();
                     var aboutSp = new StackPanel { Spacing = 4 };
@@ -541,6 +583,10 @@ namespace TileDesk
             sp.Children.Add(row);
             card.Child = sp;
             pageHost.Children.Add(card);
+            RegisterButtonRowForGamepad(
+                (checkBtn, () => { if (checkBtn.IsEnabled) InvokeButton(checkBtn); }),
+                (updateBtn, () => { if (updateBtn.Visibility == Visibility.Visible && updateBtn.IsEnabled) InvokeButton(updateBtn); }),
+                (releaseBtn, () => InvokeButton(releaseBtn)));
         }
 
         private void AddAccentColorPalette()
@@ -678,6 +724,25 @@ namespace TileDesk
             rootSp.Children.Add(row);
             card.Child = rootSp;
             pageHost.Children.Add(card);
+
+            // 主题色卡片手柄支持：←/→ 与 A 键可在「自动 + 全部预设主题色」间实时切换
+            var allAccentValues = new System.Collections.Generic.List<string>(presets.Length + 1) { "Auto" };
+            allAccentValues.AddRange(presets);
+            Action<int> stepAccent = dir =>
+            {
+                int curIdx = 0;
+                if (!WallpaperBlurService.IsAutoAccent(cfg.accentColor))
+                {
+                    string curHex = (cfg.accentColor ?? "").Trim();
+                    int found = allAccentValues.FindIndex(1, v => string.Equals(v, curHex, StringComparison.OrdinalIgnoreCase));
+                    curIdx = found >= 0 ? found : 0;
+                }
+                int nextIdx = (curIdx + (dir >= 0 ? 1 : -1) + allAccentValues.Count) % allAccentValues.Count;
+                cfg.accentColor = allAccentValues[nextIdx];
+                RefreshSelection();
+                Apply(false, false);
+            };
+            RegisterCardForGamepad(card, stepAccent, () => stepAccent(1));
         }
 
         private static Windows.UI.Color ParseHex(string hex)
@@ -715,6 +780,7 @@ namespace TileDesk
 
             card.Child = g;
             pageHost.Children.Add(card);
+            RegisterCardForGamepad(card, _ => ts.IsOn = !ts.IsOn, () => ts.IsOn = !ts.IsOn);
         }
 
         private void AddSlider(string title, double initial, double min, double max, double step, string unit, Action<double> onChange)
@@ -744,6 +810,10 @@ namespace TileDesk
             sp.Children.Add(sl);
             card.Child = sp;
             pageHost.Children.Add(card);
+            double padStep = (max - min) > 100 ? Math.Max(step, Math.Round((max - min) / 25.0)) : step;
+            RegisterCardForGamepad(card,
+                dx => sl.Value = Math.Clamp(sl.Value + dx * padStep, min, max),
+                () => sl.Value = sl.Value + padStep <= max ? sl.Value + padStep : min);
         }
 
         private void AddComboBox(string title, (string key, string label)[] options, string currentKey, Action<string> onChange)
@@ -775,6 +845,209 @@ namespace TileDesk
 
             card.Child = g;
             pageHost.Children.Add(card);
+            RegisterCardForGamepad(card,
+                dx =>
+                {
+                    if (cb.Items.Count <= 0) return;
+                    cb.SelectedIndex = (cb.SelectedIndex + (dx >= 0 ? 1 : -1) + cb.Items.Count) % cb.Items.Count;
+                },
+                () =>
+                {
+                    if (cb.Items.Count <= 0) return;
+                    cb.SelectedIndex = (cb.SelectedIndex + 1) % cb.Items.Count;
+                });
+        }
+
+        private void RegisterCardForGamepad(Border card, Action<int> onAdjust, Action onActivate, Action onBlur = null)
+        {
+            gamepadItems.Add(new GamepadSettingEntry
+            {
+                Visual = card,
+                SetHighlighted = focused =>
+                {
+                    if (focused)
+                    {
+                        card.BorderBrush = new SolidColorBrush(Colors.White);
+                        card.BorderThickness = new Thickness(2.2);
+                        card.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(44, 255, 255, 255));
+                    }
+                    else
+                    {
+                        card.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(24, 255, 255, 255));
+                        card.BorderThickness = new Thickness(1);
+                        card.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(26, 255, 255, 255));
+                        onBlur?.Invoke();
+                    }
+                },
+                OnAdjust = onAdjust,
+                OnActivate = onActivate
+            });
+        }
+
+        private void RegisterButtonRowForGamepad(params (Button Btn, Action Action)[] buttons)
+        {
+            if (buttons == null || buttons.Length == 0) return;
+            int subIdx = 0;
+            bool rowFocused = false;
+
+            void PaintButtons()
+            {
+                for (int i = 0; i < buttons.Length; i++)
+                {
+                    var b = buttons[i].Btn;
+                    bool sel = rowFocused && i == subIdx;
+                    b.BorderBrush = new SolidColorBrush(sel ? Colors.White : Windows.UI.Color.FromArgb(55, 255, 255, 255));
+                    b.BorderThickness = new Thickness(sel ? 2.2 : 1);
+                }
+            }
+
+            void MoveSub(int dir)
+            {
+                int n = buttons.Length;
+                for (int step = 1; step <= n; step++)
+                {
+                    int cand = (subIdx + (dir >= 0 ? step : -step) + n * 4) % n;
+                    if (buttons[cand].Btn.Visibility == Visibility.Visible)
+                    {
+                        subIdx = cand;
+                        break;
+                    }
+                }
+                PaintButtons();
+            }
+
+            gamepadItems.Add(new GamepadSettingEntry
+            {
+                Visual = buttons[0].Btn.Parent as FrameworkElement ?? buttons[0].Btn,
+                SetHighlighted = focused =>
+                {
+                    rowFocused = focused;
+                    if (focused && (subIdx < 0 || subIdx >= buttons.Length || buttons[subIdx].Btn.Visibility != Visibility.Visible))
+                        MoveSub(1);
+                    PaintButtons();
+                },
+                OnAdjust = MoveSub,
+                OnActivate = () =>
+                {
+                    if (subIdx >= 0 && subIdx < buttons.Length && buttons[subIdx].Btn.Visibility == Visibility.Visible)
+                        buttons[subIdx].Action?.Invoke();
+                }
+            });
+        }
+
+        private static void InvokeButton(Button btn)
+        {
+            try
+            {
+                var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.FromElement(btn)
+                    ?? new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(btn);
+                var invoker = peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)
+                    as Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider;
+                invoker?.Invoke();
+            }
+            catch { }
+        }
+
+        // ================================================================
+        //  掌机 / Xbox 手柄设置页导航
+        // ================================================================
+
+        public void MoveGamepadCategory(int delta)
+        {
+            int count = nav.MenuItems.Count;
+            if (count == 0) return;
+            int cur = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if (ReferenceEquals(nav.MenuItems[i], nav.SelectedItem)) { cur = i; break; }
+            }
+            int next = (cur + (delta >= 0 ? 1 : -1) + count) % count;
+            nav.SelectedItem = nav.MenuItems[next];
+            if (gamepadItems.Count > 0) SetGamepadItemFocus(0);
+        }
+
+        public void MoveGamepadFocus(int dy)
+        {
+            if (gamepadItems.Count == 0) return;
+            int next;
+            if (gamepadFocusIdx < 0) next = dy >= 0 ? 0 : gamepadItems.Count - 1;
+            else next = (gamepadFocusIdx + (dy >= 0 ? 1 : -1) + gamepadItems.Count) % gamepadItems.Count;
+            SetGamepadItemFocus(next);
+        }
+
+        public void AdjustGamepadValue(int dx)
+        {
+            if (gamepadItems.Count == 0) return;
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= gamepadItems.Count)
+            {
+                SetGamepadItemFocus(0);
+                return;
+            }
+            try { gamepadItems[gamepadFocusIdx].OnAdjust?.Invoke(dx); } catch { }
+        }
+
+        public void ActivateGamepadFocus()
+        {
+            if (gamepadItems.Count == 0) return;
+            if (gamepadFocusIdx < 0 || gamepadFocusIdx >= gamepadItems.Count)
+            {
+                SetGamepadItemFocus(0);
+                return;
+            }
+            try { gamepadItems[gamepadFocusIdx].OnActivate?.Invoke(); } catch { }
+        }
+
+        public void ScrollByGamepad(double deltaY)
+        {
+            double target = Math.Clamp(pageScroller.VerticalOffset + deltaY, 0, Math.Max(0, pageScroller.ScrollableHeight));
+            pageScroller.ChangeView(null, target, null, true);
+        }
+
+        public System.Drawing.Rectangle GetFocusScreenRect()
+        {
+            if (Hwnd == IntPtr.Zero || !Native.GetWindowRect(Hwnd, out RECT wr))
+                return System.Drawing.Rectangle.Empty;
+            if (gamepadFocusIdx >= 0 && gamepadFocusIdx < gamepadItems.Count)
+            {
+                try
+                {
+                    var vis = gamepadItems[gamepadFocusIdx].Visual;
+                    var xform = vis.TransformToVisual(Content);
+                    var p = xform.TransformPoint(new Windows.Foundation.Point(0, 0));
+                    double sc = Native.GetWindowScale(Hwnd);
+                    return new System.Drawing.Rectangle(
+                        wr.Left + (int)Math.Round(p.X * sc),
+                        wr.Top + (int)Math.Round(p.Y * sc),
+                        Math.Max(60, (int)Math.Round(vis.ActualWidth * sc)),
+                        Math.Max(36, (int)Math.Round(vis.ActualHeight * sc)));
+                }
+                catch { }
+            }
+            return new System.Drawing.Rectangle(wr.Left, wr.Top, wr.Right - wr.Left, wr.Bottom - wr.Top);
+        }
+
+        private void SetGamepadItemFocus(int idx)
+        {
+            if (gamepadFocusIdx >= 0 && gamepadFocusIdx < gamepadItems.Count)
+                gamepadItems[gamepadFocusIdx].SetHighlighted?.Invoke(false);
+            gamepadFocusIdx = (idx >= 0 && idx < gamepadItems.Count) ? idx : -1;
+            if (gamepadFocusIdx >= 0)
+            {
+                var entry = gamepadItems[gamepadFocusIdx];
+                entry.SetHighlighted?.Invoke(true);
+                try
+                {
+                    var vis = entry.Visual;
+                    var pt = vis.TransformToVisual(pageHost).TransformPoint(new Windows.Foundation.Point(0, 0));
+                    double topY = pt.Y;
+                    double botY = topY + Math.Max(48, vis.ActualHeight);
+                    double curOff = pageScroller.VerticalOffset;
+                    double vh = pageScroller.ViewportHeight > 80 ? pageScroller.ViewportHeight : 480;
+                    if (topY < curOff + 16) pageScroller.ChangeView(null, Math.Max(0, topY - 24), null, false);
+                    else if (botY > curOff + vh - 20) pageScroller.ChangeView(null, Math.Max(0, botY - vh + 32), null, false);
+                }
+                catch { }
+            }
         }
 
         private void AddTextBox(string title, string initial, Action<string> onChange)
@@ -783,11 +1056,36 @@ namespace TileDesk
             var sp = new StackPanel { Spacing = 6 };
             sp.Children.Add(new TextBlock { Text = title, FontSize = 14 });
             var tb = new TextBox { Text = initial ?? "", PlaceholderText = "如：Beijing / Shanghai（回车或失焦生效，留空自动定位）" };
-            tb.LostFocus += (s, e) => onChange(tb.Text ?? "");
-            tb.KeyDown += (s, e) => { if (e.Key == Windows.System.VirtualKey.Enter) onChange(tb.Text ?? ""); };
+            string lastSubmitted = initial ?? "";
+            Action commitIfChanged = () =>
+            {
+                string cur = tb.Text ?? "";
+                if (!string.Equals(cur, lastSubmitted, StringComparison.Ordinal))
+                {
+                    lastSubmitted = cur;
+                    onChange(cur);
+                }
+            };
+            tb.LostFocus += (s, e) => commitIfChanged();
+            tb.KeyDown += (s, e) => { if (e.Key == Windows.System.VirtualKey.Enter) commitIfChanged(); };
             sp.Children.Add(tb);
             card.Child = sp;
             pageHost.Children.Add(card);
+            RegisterCardForGamepad(
+                card,
+                null,
+                () =>
+                {
+                    tb.Focus(FocusState.Programmatic);
+                    tb.SelectAll();
+                    DispatcherQueue.TryEnqueue(() => Native.ShowTouchKeyboard(Hwnd));
+                },
+                onBlur: () =>
+                {
+                    commitIfChanged();
+                    if (tb.FocusState != FocusState.Unfocused)
+                        pageScroller.Focus(FocusState.Programmatic);
+                });
         }
 
         private static Border MakeSettingCard() => new Border

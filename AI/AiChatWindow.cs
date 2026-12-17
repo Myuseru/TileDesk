@@ -91,6 +91,9 @@ namespace TileDesk
         private bool forceClosing;
         private bool suppressDeactivateHide;
         private bool pinned;
+        private long touchKeyboardGraceUntilTick;
+        private ScrollViewer profilesFormScroll;
+        private ContentControl gamepadFocusSink;
         private sealed class SessionStreamState
         {
             public CancellationTokenSource Cts;
@@ -169,6 +172,10 @@ namespace TileDesk
         private AiProfile editingProfile;
 
         public bool IsShown => isVisible;
+        public IntPtr Hwnd => hwnd;
+        public bool IsProfilesOpen => profilesOverlay.Visibility == Visibility.Visible;
+        private int gamepadChatIdx = -1;
+        private int gamepadProfIdx = -1;
 
         public AiChatWindow(Config config, Windows.UI.Color accent)
         {
@@ -450,11 +457,13 @@ namespace TileDesk
             mainBody.Children.Add(chatLayoutGrid);
             mainBody.Children.Add(profilesOverlay);
 
+            gamepadFocusSink = new ContentControl { Width = 1, Height = 1, Opacity = 0, IsHitTestVisible = false, IsTabStop = true };
             rootGrid = new Grid { RequestedTheme = ElementTheme.Dark };
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             Grid.SetRow(topBar, 0);
             Grid.SetRow(mainBody, 1);
+            rootGrid.Children.Add(gamepadFocusSink);
             rootGrid.Children.Add(topBar);
             rootGrid.Children.Add(mainBody);
 
@@ -487,7 +496,7 @@ namespace TileDesk
                 if (e.WindowActivationState == WindowActivationState.Deactivated)
                 {
                     if (!Native.KeyDown(Native.VK_LBUTTON)) StopSettleFocusTimer();
-                    if (CanAutoHideOnBlur() && Environment.TickCount64 - shownTick > 140)
+                    if (CanAutoHideOnBlur() && Environment.TickCount64 - shownTick > 140 && !IsTouchKeyboardActive())
                     {
                         HidePopup();
                     }
@@ -499,12 +508,12 @@ namespace TileDesk
             {
                 if (!isVisible || isHiding) { blurGuardTimer.Stop(); return; }
                 if (!CanAutoHideOnBlur()) return;
-                // 等待拉出手势的左键松开并度过极短 150ms 稳定期；之后只要前台已切走就必定自动收起，杜绝失焦滞留
+                // 等待拉出手势的左键松开并度过极短 150ms 稳定期；之后只要前台已切走（且非触摸键盘）就自动收起，杜绝失焦滞留
                 if (settleFocusTimer != null && settleFocusTimer.IsEnabled) return;
                 if (Environment.TickCount64 - shownTick <= 150) return;
 
                 IntPtr fg = GetForegroundWindow();
-                if (fg != hwnd)
+                if (fg != hwnd && !IsTouchKeyboardActive(fg))
                 {
                     HidePopup();
                 }
@@ -609,6 +618,19 @@ namespace TileDesk
         private bool CanAutoHideOnBlur() =>
             isVisible && !isHiding && !pinned && !suppressDeactivateHide && !draggingWindow;
 
+        private bool IsTouchKeyboardActive(IntPtr fg = default)
+        {
+            if (Native.IsTouchKeyboardVisibleOrGrace()) return true;
+            if (Environment.TickCount64 < touchKeyboardGraceUntilTick) return true;
+            IntPtr h = fg != IntPtr.Zero ? fg : GetForegroundWindow();
+            if (h == IntPtr.Zero) return false;
+            var sb = new StringBuilder(64);
+            if (Native.GetClassName(h, sb, sb.Capacity) <= 0) return false;
+            string cls = sb.ToString();
+            return string.Equals(cls, "IPTip_Main_Window", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cls, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase);
+        }
+
         private void StopSettleFocusTimer()
         {
             if (settleFocusTimer != null)
@@ -643,7 +665,7 @@ namespace TileDesk
             ScrollToBottom();
         }
 
-        public void ShowFromEdge(ScreenEdge edge, bool openProfilesManager = false)
+        public void ShowFromEdge(ScreenEdge edge, bool openProfilesManager = false, bool openedByGamepad = false)
         {
             if (forceClosing) return;
             StopSettleFocusTimer();
@@ -677,8 +699,10 @@ namespace TileDesk
             if (!openProfilesManager && activeSession != null)
                 OnSessionViewed?.Invoke(activeSession.Id);
 
-            // 唤出瞬间立即聚焦输入框，消除等待延迟
-            if (!openProfilesManager)
+            // 鼠标/手势唤出立即聚焦输入框方便打字；手柄唤出则只画白框不激活输入框，待用户按 A 再开虚拟键盘
+            if (openedByGamepad)
+                DispatcherQueue.TryEnqueue(() => { if (isVisible && !isHiding) { ForceForegroundNoFlash(); FocusFirstControlForGamepad(); } });
+            else if (!openProfilesManager)
                 DispatcherQueue.TryEnqueue(() => { if (isVisible && !isHiding && GetForegroundWindow() == hwnd) inputBox.Focus(FocusState.Programmatic); });
 
             // 若是从边缘按住左键拉出，待本次拉出松手瞬间补一次防丢失激活（绝不拉长失焦豁免期，若用户已点击外部则立刻放手让其收起）
@@ -1468,7 +1492,8 @@ namespace TileDesk
                     delta => { state.ThinkSb.Append(delta); FlushLiveUI(); },
                     delta => { state.TextSb.Append(delta); FlushLiveUI(); },
                     state.Cts.Token,
-                    enableWebSearch: targetSession.EnableWebSearch);
+                    enableWebSearch: targetSession.EnableWebSearch,
+                    sessionId: targetSession.Id);
 
                 FlushLiveUI(force: true);
                 assistantMsg.Reasoning = state.ThinkSb.ToString();
@@ -1779,13 +1804,14 @@ namespace TileDesk
             return root;
         }
 
+        private static readonly Regex FenceRegex = new Regex(@"```([a-zA-Z0-9_+#\-\.]*)[ \t]*\r?\n([\s\S]*?)```", RegexOptions.Compiled);
+
         private List<UIElement> BuildMarkdownBlocks(string md)
         {
             var blocks = new List<UIElement>();
-            var fenceRegex = new Regex(@"```([a-zA-Z0-9_+#\-\.]*)[ \t]*\r?\n([\s\S]*?)```", RegexOptions.Compiled);
             int lastIdx = 0;
 
-            foreach (Match match in fenceRegex.Matches(md))
+            foreach (Match match in FenceRegex.Matches(md))
             {
                 if (match.Index > lastIdx)
                     AddRichParagraphs(blocks, md.Substring(lastIdx, match.Index - lastIdx));
@@ -1979,6 +2005,7 @@ namespace TileDesk
             protoCombo.Items.Add(new ComboBoxItem { Tag = "OpenAI", Content = "OpenAI 兼容（含中转/DeepSeek/OpenRouter）" });
             protoCombo.Items.Add(new ComboBoxItem { Tag = "Claude", Content = "Claude (Anthropic Messages)" });
             protoCombo.Items.Add(new ComboBoxItem { Tag = "Gemini", Content = "Gemini (Google AI)" });
+            protoCombo.Items.Add(new ComboBoxItem { Tag = "OpenCodeGo", Content = "OpenCode Go 订阅（自动按模型适配协议 + 会话头）" });
 
             urlBox = new TextBox { Header = "Base URL（接口地址）", PlaceholderText = "https://api.openai.com/v1" };
             keyBox = new PasswordBox { Header = "API 密钥（仅本机当前 Windows 用户可解密）", PlaceholderText = "sk-... / AIza..." };
@@ -2007,7 +2034,9 @@ namespace TileDesk
                 if (string.IsNullOrEmpty(cur) ||
                     cur == AiProfile.DefaultBaseUrlFor("OpenAI") ||
                     cur == AiProfile.DefaultBaseUrlFor("Claude") ||
-                    cur == AiProfile.DefaultBaseUrlFor("Gemini"))
+                    cur == AiProfile.DefaultBaseUrlFor("Gemini") ||
+                    cur == AiProfile.DefaultBaseUrlFor("OpenCodeGo") ||
+                    (nextProto == "OpenCodeGo" && cur.Contains("opencode.ai", StringComparison.OrdinalIgnoreCase) && !cur.Contains("/go/", StringComparison.OrdinalIgnoreCase)))
                     capUrl.Text = AiProfile.DefaultBaseUrlFor(nextProto);
             };
 
@@ -2037,9 +2066,9 @@ namespace TileDesk
             formSp.Children.Add(btnRow);
             formSp.Children.Add(statusTxt);
 
-            var formScroll = new ScrollViewer { Content = formSp };
-            Grid.SetColumn(formScroll, 1);
-            overlay.Children.Add(formScroll);
+            profilesFormScroll = new ScrollViewer { Content = formSp };
+            Grid.SetColumn(profilesFormScroll, 1);
+            overlay.Children.Add(profilesFormScroll);
 
             return overlay;
         }
@@ -2277,5 +2306,238 @@ namespace TileDesk
             ".gif" => "image/gif",
             _ => "image/png"
         };
+
+        // ================================================================
+        //  掌机 / Xbox 手柄全界面控制（对话页 + 接口方案配置页 + 虚拟键盘）
+        // ================================================================
+
+        private Control[] GetGamepadChatControls() =>
+            new Control[] { inputBox, sendBtn, profileCombo, modelCombo, effortCombo, webSearchBtn, pinBtn, configToggleBtn };
+
+        private Control[] GetGamepadProfileControls() =>
+            new Control[] { profNameBox, profProtocolCombo, profBaseUrlBox, profApiKeyBox, profSysPromptBox, profFetchBtn };
+
+        private static void PaintWhiteFocus(Control ctl, bool focused)
+        {
+            if (ctl == null) return;
+            ctl.BorderBrush = new SolidColorBrush(focused ? Colors.White : Windows.UI.Color.FromArgb(46, 255, 255, 255));
+            ctl.BorderThickness = new Thickness(focused ? 2.2 : 1);
+        }
+
+        private static void InvokeAiButton(Button btn)
+        {
+            if (btn == null || !btn.IsEnabled) return;
+            try
+            {
+                var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.FromElement(btn)
+                    ?? new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(btn);
+                var invoker = peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)
+                    as Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider;
+                invoker?.Invoke();
+            }
+            catch { }
+        }
+
+        private void ClearAiGamepadHighlights()
+        {
+            foreach (var c in GetGamepadChatControls()) PaintWhiteFocus(c, false);
+            foreach (var c in GetGamepadProfileControls()) PaintWhiteFocus(c, false);
+        }
+
+        private void FocusControlWithoutActivatingText(Control ctl)
+        {
+            if (ctl == null) return;
+            // 手柄导航切到文字输入框时仅保留白色外框，不自动激活输入光标，避免抢占或默认激活；仅按 A 时才激活输入并弹虚拟键盘
+            if (ctl is TextBox || ctl is PasswordBox)
+                gamepadFocusSink?.Focus(FocusState.Programmatic);
+            else
+                ctl.Focus(FocusState.Programmatic);
+        }
+
+        public void FocusFirstControlForGamepad()
+        {
+            ClearAiGamepadHighlights();
+            if (IsProfilesOpen)
+            {
+                gamepadProfIdx = 0;
+                var first = GetGamepadProfileControls()[0];
+                PaintWhiteFocus(first, true);
+                FocusControlWithoutActivatingText(first);
+            }
+            else
+            {
+                gamepadChatIdx = 0;
+                var first = GetGamepadChatControls()[0];
+                PaintWhiteFocus(first, true);
+                FocusControlWithoutActivatingText(first);
+            }
+        }
+
+        public void MoveGamepadFocus(int dx, int dy)
+        {
+            if (!isVisible) return;
+            int step = dy != 0 ? (dy > 0 ? 1 : -1) : (dx > 0 ? 1 : -1);
+            if (IsProfilesOpen)
+            {
+                var list = GetGamepadProfileControls();
+                if (dx != 0 && gamepadProfIdx == 1 && profProtocolCombo.Items.Count > 0)
+                {
+                    profProtocolCombo.SelectedIndex = (profProtocolCombo.SelectedIndex + (dx > 0 ? 1 : -1) + profProtocolCombo.Items.Count) % profProtocolCombo.Items.Count;
+                    return;
+                }
+                ClearAiGamepadHighlights();
+                gamepadProfIdx = gamepadProfIdx < 0 ? 0 : (gamepadProfIdx + step + list.Length) % list.Length;
+                PaintWhiteFocus(list[gamepadProfIdx], true);
+                FocusControlWithoutActivatingText(list[gamepadProfIdx]);
+                return;
+            }
+
+            var chatList = GetGamepadChatControls();
+            // 当焦点位于接口/模型/推理强度下拉框时，左右方向键直接切换选项
+            if (dx != 0 && gamepadChatIdx >= 0 && gamepadChatIdx < chatList.Length && chatList[gamepadChatIdx] is ComboBox cb && cb.Items.Count > 0)
+            {
+                cb.SelectedIndex = (cb.SelectedIndex + (dx > 0 ? 1 : -1) + cb.Items.Count) % cb.Items.Count;
+                return;
+            }
+            ClearAiGamepadHighlights();
+            gamepadChatIdx = gamepadChatIdx < 0 ? 0 : (gamepadChatIdx + step + chatList.Length) % chatList.Length;
+            PaintWhiteFocus(chatList[gamepadChatIdx], true);
+            FocusControlWithoutActivatingText(chatList[gamepadChatIdx]);
+        }
+
+        public void ActivateGamepadFocus()
+        {
+            if (!isVisible) return;
+            if (IsProfilesOpen)
+            {
+                var list = GetGamepadProfileControls();
+                if (gamepadProfIdx < 0 || gamepadProfIdx >= list.Length) { FocusFirstControlForGamepad(); return; }
+                Control cur = list[gamepadProfIdx];
+                if (cur is TextBox tb) { touchKeyboardGraceUntilTick = Environment.TickCount64 + 1200; tb.Focus(FocusState.Programmatic); DispatcherQueue.TryEnqueue(() => Native.ShowTouchKeyboard(hwnd)); }
+                else if (cur is PasswordBox pb) { touchKeyboardGraceUntilTick = Environment.TickCount64 + 1200; pb.Focus(FocusState.Programmatic); DispatcherQueue.TryEnqueue(() => Native.ShowTouchKeyboard(hwnd)); }
+                else if (cur is ComboBox cb && cb.Items.Count > 0) cb.SelectedIndex = (cb.SelectedIndex + 1) % cb.Items.Count;
+                else if (cur is Button b) { SaveEditingProfile(silent: true); InvokeAiButton(b); }
+                return;
+            }
+
+            var chatList = GetGamepadChatControls();
+            if (gamepadChatIdx < 0 || gamepadChatIdx >= chatList.Length) { FocusFirstControlForGamepad(); return; }
+            Control target = chatList[gamepadChatIdx];
+            if (target is TextBox itb)
+            {
+                touchKeyboardGraceUntilTick = Environment.TickCount64 + 1200;
+                itb.Focus(FocusState.Programmatic);
+                DispatcherQueue.TryEnqueue(() => Native.ShowTouchKeyboard(hwnd));
+            }
+            else if (target is ComboBox cb && cb.Items.Count > 0)
+            {
+                cb.SelectedIndex = (cb.SelectedIndex + 1) % cb.Items.Count;
+            }
+            else if (target is Button btn)
+            {
+                InvokeAiButton(btn);
+            }
+        }
+
+        public void MoveGamepadSessionOrProfile(int dir)
+        {
+            if (!isVisible) return;
+            if (IsProfilesOpen)
+            {
+                if (profiles.Count <= 1) return;
+                SaveEditingProfile(silent: true);
+                int idx = profiles.FindIndex(p => ReferenceEquals(p, editingProfile));
+                if (idx < 0) idx = 0;
+                int next = (idx + (dir >= 0 ? 1 : -1) + profiles.Count) % profiles.Count;
+                SelectEditingProfile(profiles[next]);
+                RefreshProfileListUI();
+                return;
+            }
+
+            if (sessions.Count <= 1) return;
+            int sIdx = sessions.FindIndex(s => ReferenceEquals(s, activeSession));
+            if (sIdx < 0) sIdx = 0;
+            int sNext = (sIdx + (dir >= 0 ? 1 : -1) + sessions.Count) % sessions.Count;
+            SelectSession(sessions[sNext]);
+        }
+
+        public void TriggerGamepadSecondaryAction()
+        {
+            if (!isVisible) return;
+            if (IsProfilesOpen)
+            {
+                SaveEditingProfile(silent: true);
+                InvokeAiButton(profFetchBtn);
+            }
+            else
+            {
+                CreateAndSelectNewSession();
+                FocusFirstControlForGamepad();
+            }
+        }
+
+        public void ToggleProfilesFromGamepad()
+        {
+            if (!isVisible) return;
+            ToggleProfilesPanel();
+            FocusFirstControlForGamepad();
+        }
+
+        /// <summary>返回 true 表示整个 AI 窗口已收起（可交还桌面焦点），false 表示仅从配置页返回对话页。</summary>
+        public bool CancelFromGamepad()
+        {
+            if (!isVisible) return true;
+            if (IsProfilesOpen)
+            {
+                SaveEditingProfile(silent: true);
+                HideProfilesPanel();
+                FocusFirstControlForGamepad();
+                return false;
+            }
+            ClearAiGamepadHighlights();
+            HidePopup();
+            return true;
+        }
+
+        public void ScrollByGamepad(double deltaY)
+        {
+            if (!isVisible) return;
+            ScrollViewer sc = IsProfilesOpen ? profilesFormScroll : messagesScroller;
+            if (sc == null) return;
+            double target = Math.Clamp(sc.VerticalOffset + deltaY, 0, Math.Max(0, sc.ScrollableHeight));
+            sc.ChangeView(null, target, null, true);
+        }
+
+        public System.Drawing.Rectangle GetFocusScreenRect()
+        {
+            if (!Native.GetWindowRect(hwnd, out RECT wr)) return System.Drawing.Rectangle.Empty;
+            Control cur = null;
+            if (IsProfilesOpen)
+            {
+                var list = GetGamepadProfileControls();
+                if (gamepadProfIdx >= 0 && gamepadProfIdx < list.Length) cur = list[gamepadProfIdx];
+            }
+            else
+            {
+                var list = GetGamepadChatControls();
+                if (gamepadChatIdx >= 0 && gamepadChatIdx < list.Length) cur = list[gamepadChatIdx];
+            }
+            if (cur != null)
+            {
+                try
+                {
+                    var xform = cur.TransformToVisual(Content);
+                    var p = xform.TransformPoint(new Windows.Foundation.Point(0, 0));
+                    double sc = Native.GetWindowScale(hwnd);
+                    return new System.Drawing.Rectangle(
+                        wr.Left + (int)Math.Round(p.X * sc),
+                        wr.Top + (int)Math.Round(p.Y * sc),
+                        Math.Max(40, (int)Math.Round(cur.ActualWidth * sc)),
+                        Math.Max(32, (int)Math.Round(cur.ActualHeight * sc)));
+                }
+                catch { }
+            }
+            return new System.Drawing.Rectangle(wr.Left, wr.Top, wr.Right - wr.Left, wr.Bottom - wr.Top);
+        }
     }
 }

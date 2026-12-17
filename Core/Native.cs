@@ -192,12 +192,239 @@ namespace TileDesk
         public static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);
         public static bool KeyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
         public const int VK_LBUTTON = 0x01;
         public const int VK_RBUTTON = 0x02;
         public const int VK_MBUTTON = 0x04;
         public const int VK_CONTROL = 0x11;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INPUTUNION
+        {
+            [FieldOffset(0)] public KEYBDINPUT ki;
+            // 补齐联合体尺寸与 Win64 MOUSEINPUT (32 bytes) 对齐，防止 SendInput 因 cbSize 不符被拒绝
+            [FieldOffset(24)] private long pad;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public INPUTUNION u;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDesktopWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [ComImport, Guid("37C994E7-432B-4834-A2F7-DCE1F13B834B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface ITipInvocation
+        {
+            void Toggle(IntPtr hwnd);
+        }
+
+        [ComImport, Guid("5752238B-24F0-495A-82F1-2FD593056796"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IFrameworkInputPane
+        {
+            int Advise(IntPtr pWindow, IntPtr pHandler, out uint pdwCookie);
+            int AdviseWithHWND(IntPtr hwnd, IntPtr pHandler, out uint pdwCookie);
+            int Unadvise(uint dwCookie);
+            int Location(out RECT prcInputPaneScreenLocation);
+        }
+
+        private static long touchKeyboardGraceUntilTick;
+        private static long lastTouchKbProbeTick;
+        private static bool lastTouchKbVisible;
+        private static IntPtr cachedTextInputHostHwnd;
+
+        /// <summary>
+        /// 温和激活独立弹窗（设置页/重命名框/图标选框/右键菜单）为前台窗口：
+        /// 严格遵守 WinUI 3 官方建议，绝不使用 AttachThreadInput 或虚拟 Alt 键（会破坏 WinUI 3 InputSite 指针捕获导致全局鼠标点击失效）。
+        /// </summary>
+        public static void ActivatePopupWindow(IntPtr popupHwnd)
+        {
+            if (popupHwnd == IntPtr.Zero) return;
+            try { SetForegroundWindow(popupHwnd); } catch { }
+        }
+
+        private static bool IsTextInputHostUncloaked()
+        {
+            const int DWMWA_CLOAKED = 14;
+            try
+            {
+                if (cachedTextInputHostHwnd == IntPtr.Zero || !IsWindow(cachedTextInputHostHwnd))
+                {
+                    cachedTextInputHostHwnd = IntPtr.Zero;
+                    var clsBuf = new StringBuilder(64);
+                    var titleBuf = new StringBuilder(64);
+                    EnumWindows((h, lp) =>
+                    {
+                        clsBuf.Clear();
+                        if (GetClassName(h, clsBuf, clsBuf.Capacity) <= 0) return true;
+                        if (!string.Equals(clsBuf.ToString(), "Windows.UI.Core.CoreWindow", StringComparison.Ordinal)) return true;
+                        titleBuf.Clear();
+                        if (GetWindowText(h, titleBuf, titleBuf.Capacity) <= 0) return true;
+                        string title = titleBuf.ToString();
+                        if (title.Contains("Windows 输入体验", StringComparison.Ordinal)
+                            || title.Contains("Windows Input Experience", StringComparison.OrdinalIgnoreCase))
+                        {
+                            cachedTextInputHostHwnd = h;
+                            return false;
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                if (cachedTextInputHostHwnd != IntPtr.Zero && IsWindowVisible(cachedTextInputHostHwnd))
+                {
+                    if (DwmGetWindowAttribute(cachedTextInputHostHwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked == 0)
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>检测 Windows 11 原生触摸/手柄虚拟键盘当前是否显示（兼容停靠 IFrameworkInputPane 与浮动 TextInputHost DWM Cloak 状态，70ms 缓存，0 泄漏）。</summary>
+        public static bool IsTouchKeyboardVisible(bool forceFresh = false)
+        {
+            long now = Environment.TickCount64;
+            if (!forceFresh && now - lastTouchKbProbeTick < 70)
+                return lastTouchKbVisible;
+
+            lastTouchKbProbeTick = now;
+            if (IsTextInputHostUncloaked())
+            {
+                lastTouchKbVisible = true;
+                return true;
+            }
+
+            object paneObj = null;
+            try
+            {
+                var clsid = new Guid("D5120AA3-46BA-44C5-822D-CA8092C1FC72"); // CLSID_FrameworkInputPane
+                Type t = Type.GetTypeFromCLSID(clsid, throwOnError: false);
+                if (t != null)
+                {
+                    paneObj = Activator.CreateInstance(t);
+                    if (paneObj is IFrameworkInputPane pane && pane.Location(out RECT rc) == 0)
+                    {
+                        lastTouchKbVisible = (rc.Right - rc.Left) > 40 && (rc.Bottom - rc.Top) > 40;
+                        return lastTouchKbVisible;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (paneObj != null && Marshal.IsComObject(paneObj))
+                    try { Marshal.FinalReleaseComObject(paneObj); } catch { }
+            }
+            lastTouchKbVisible = false;
+            return false;
+        }
+
+        /// <summary>虚拟键盘正在显示，或刚在 300ms 内被主动唤起时返回 true，用于暂停 TileDesk 截获手柄。</summary>
+        public static bool IsTouchKeyboardVisibleOrGrace()
+        {
+            if (Environment.TickCount64 < touchKeyboardGraceUntilTick) return true;
+            return IsTouchKeyboardVisible(forceFresh: false);
+        }
+
+        /// <summary>
+        /// 弹出 Windows 11 原生虚拟/手柄键盘（零句柄泄漏）：
+        /// 先检测是否已真实显示避免二次 Toggle 误关闭；直接调用原生 ITipInvocation::Toggle(ownerHwnd)，失败则兜底 TabTip.exe。
+        /// </summary>
+        public static void ShowTouchKeyboard(IntPtr ownerHwnd)
+        {
+            touchKeyboardGraceUntilTick = Environment.TickCount64 + 300;
+            if (IsTouchKeyboardVisible(forceFresh: true)) return;
+
+            object tipObj = null;
+            try
+            {
+                var clsid = new Guid("4CE576FA-83DC-4F88-951C-9D0782B4E376"); // CLSID_UIHostNoLaunch
+                Type t = Type.GetTypeFromCLSID(clsid, throwOnError: false);
+                if (t != null)
+                {
+                    tipObj = Activator.CreateInstance(t);
+                    if (tipObj is ITipInvocation tip)
+                    {
+                        tip.Toggle(ownerHwnd != IntPtr.Zero ? ownerHwnd : GetDesktopWindow());
+                        lastTouchKbProbeTick = 0;
+                        return;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (tipObj != null && Marshal.IsComObject(tipObj))
+                    try { Marshal.FinalReleaseComObject(tipObj); } catch { }
+            }
+
+            try
+            {
+                string tabTip = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFiles),
+                    @"microsoft shared\ink\TabTip.exe");
+                if (System.IO.File.Exists(tabTip))
+                {
+                    using var _ = Process.Start(new ProcessStartInfo(tabTip) { UseShellExecute = true });
+                    lastTouchKbProbeTick = 0;
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>向系统发送标准虚拟按键（纯栈/值类型，0 句柄分配），用于手柄辅助任务栏交接（Win+T / Tab / Shift+Tab / Esc）。</summary>
+        public static void SendVirtualKey(ushort vk, bool withWin = false, bool withShift = false)
+        {
+            const uint INPUT_KEYBOARD = 1;
+            const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+            const uint KEYEVENTF_KEYUP = 0x0002;
+            const ushort VK_LWIN = 0x5B;
+            const ushort VK_SHIFT = 0x10;
+            uint vkExt = (vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28 || vk == 0x5B || vk == 0x5D) ? KEYEVENTF_EXTENDEDKEY : 0u;
+            try
+            {
+                int modCount = (withWin ? 1 : 0) + (withShift ? 1 : 0);
+                var inputs = new INPUT[2 + modCount * 2];
+                int n = 0;
+                if (withWin) inputs[n++] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = VK_LWIN, dwFlags = KEYEVENTF_EXTENDEDKEY } } };
+                if (withShift) inputs[n++] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = VK_SHIFT, dwFlags = 0 } } };
+                inputs[n++] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = vk, dwFlags = vkExt } } };
+                inputs[n++] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = vk, dwFlags = vkExt | KEYEVENTF_KEYUP } } };
+                if (withShift) inputs[n++] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = VK_SHIFT, dwFlags = KEYEVENTF_KEYUP } } };
+                if (withWin) inputs[n++] = new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = new KEYBDINPUT { wVk = VK_LWIN, dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP } } };
+                SendInput((uint)n, inputs, Marshal.SizeOf<INPUT>());
+            }
+            catch { }
+        }
 
         [DllImport("user32.dll")]
         public static extern uint GetDpiForWindow(IntPtr hWnd);
@@ -316,10 +543,33 @@ namespace TileDesk
 
         public static Rectangle PrimaryWorkingArea()
         {
+            var scr = PrimaryScreenBounds();
+            Rectangle wa = new Rectangle(0, 0, Math.Max(1920, scr.Width), Math.Max(1040, scr.Height - 40));
             RECT r = new RECT();
             if (SystemParametersInfo(0x0030, 0, ref r, 0) && r.Width > 0 && r.Height > 0) // SPI_GETWORKAREA
-                return new Rectangle(r.Left, r.Top, r.Width, r.Height);
-            return new Rectangle(0, 0, 1920, 1040);
+                wa = new Rectangle(r.Left, r.Top, r.Width, r.Height);
+
+            // 防御性交叉校验主屏顶部任务栏真实位置：防止开机竞态/全屏退出/第三方顶栏暂未写回 SPI_SETWORKAREA 时第一行磁贴嵌进顶栏！
+            try
+            {
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                if (tray != IntPtr.Zero && IsWindowVisible(tray) && GetWindowRect(tray, out RECT tr))
+                {
+                    int tw = tr.Right - tr.Left;
+                    int th = tr.Bottom - tr.Top;
+                    bool isDockedTop = tr.Top <= scr.Top + 2 && tr.Bottom > scr.Top + 16 &&
+                                       th < scr.Height / 3 && tw >= scr.Width * 0.7;
+                    if (isDockedTop && wa.Top < tr.Bottom)
+                    {
+                        int newTop = tr.Bottom;
+                        int newH = Math.Max(200, wa.Bottom - newTop);
+                        wa = new Rectangle(wa.Left, newTop, wa.Width, newH);
+                    }
+                }
+            }
+            catch { }
+
+            return wa;
         }
 
         [DllImport("user32.dll")]
@@ -457,7 +707,7 @@ namespace TileDesk
             if (string.IsNullOrEmpty(path)) return;
             try
             {
-                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = true });
+                using var _ = Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = true });
             }
             catch { }
         }

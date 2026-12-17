@@ -281,7 +281,7 @@ namespace TileDesk
                 onProgress?.Invoke(1.0, "校验通过，正在应用更新并重启…");
                 Config.LogEvent($"更新下载校验完成 ({fi.Length} bytes)，准备替换 {currentExe} 并重启");
 
-                LaunchReplaceAndRestartScript(Process.GetCurrentProcess().Id, tmpExe, currentExe);
+                LaunchReplaceAndRestartScript(Environment.ProcessId, tmpExe, currentExe);
                 requestAppExit?.Invoke();
                 return (true, "");
             }
@@ -327,7 +327,7 @@ namespace TileDesk
                 UseShellExecute = false,
                 WindowStyle = ProcessWindowStyle.Hidden
             };
-            Process.Start(psi);
+            using var _ = Process.Start(psi);
         }
     }
 }

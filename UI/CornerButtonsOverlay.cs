@@ -19,14 +19,25 @@ namespace TileDesk
         private float reveal = 0.0f; // 悬停右下角或拖拽卡片时渐显 (0..1)
         private int bottomLift = 16;
         private int hoverIdx = -1; // 0 = trash, 1 = settings
+        private int gamepadFocusIdx = -1;
         private bool trashDragHot;
         private Color accentColor = Color.FromArgb(255, 76, 154, 255);
 
-        private float EffectiveOpacity => opacity * reveal;
+        private float EffectiveOpacity => opacity * (gamepadFocusIdx >= 0 ? 1.0f : reveal);
 
         // 相对于 host 左上角的两个按钮中心区域（物理像素）
         private RectangleF trashRc, ctrlRc;
-        private Rectangle trashScreenRc;
+        private Rectangle trashScreenRc, ctrlScreenRc;
+
+        public void SetGamepadFocus(int idx)
+        {
+            int next = (idx == 0 || idx == 1) ? idx : -1;
+            if (gamepadFocusIdx == next) return;
+            gamepadFocusIdx = next;
+            Redraw();
+        }
+
+        public Rectangle GetButtonScreenRect(int idx) => idx == 0 ? trashScreenRc : (idx == 1 ? ctrlScreenRc : Rectangle.Empty);
 
         public IntPtr Handle => host.Handle;
 
@@ -193,16 +204,21 @@ namespace TileDesk
                 winY + (int)Math.Round(trashRc.Y),
                 (int)Math.Round(trashRc.Width),
                 (int)Math.Round(trashRc.Height));
+            ctrlScreenRc = new Rectangle(
+                winX + (int)Math.Round(ctrlRc.X),
+                winY + (int)Math.Round(ctrlRc.Y),
+                (int)Math.Round(ctrlRc.Width),
+                (int)Math.Round(ctrlRc.Height));
 
             host.Render(winX, winY, w, h, eff, (g, cw, ch) =>
             {
-                DrawFeatheredButton(g, trashRc, "\uE74D", hoverIdx == 0, trashDragHot, sc);
-                DrawFeatheredButton(g, ctrlRc, "\uE713", hoverIdx == 1, false, sc);
+                DrawFeatheredButton(g, trashRc, "\uE74D", hoverIdx == 0 || gamepadFocusIdx == 0, trashDragHot, gamepadFocusIdx == 0, sc);
+                DrawFeatheredButton(g, ctrlRc, "\uE713", hoverIdx == 1 || gamepadFocusIdx == 1, false, gamepadFocusIdx == 1, sc);
             });
             host.SetVisible(true);
         }
 
-        private void DrawFeatheredButton(Graphics g, RectangleF rc, string glyph, bool hovered, bool dangerHot, float sc)
+        private void DrawFeatheredButton(Graphics g, RectangleF rc, string glyph, bool hovered, bool dangerHot, bool gamepadFocused, float sc)
         {
             // 1) 无硬边界的径向羽化柔雾底（像哈基米底图羽化一样，平滑衰减至边缘 0 透明，零边框线！）
             using (var gp = new GraphicsPath())
@@ -230,6 +246,16 @@ namespace TileDesk
                     Positions = new[] { 0f, 0.45f, 1f }
                 };
                 g.FillPath(pg, gp);
+            }
+
+            if (gamepadFocused)
+            {
+                float inset = 8.5f * sc;
+                var ring = new RectangleF(rc.X + inset, rc.Y + inset, rc.Width - inset * 2, rc.Height - inset * 2);
+                using var outerShadow = new Pen(Color.FromArgb(150, 0, 0, 0), Math.Max(3.4f, 3.6f * sc));
+                using var whitePen = new Pen(Color.FromArgb(250, 255, 255, 255), Math.Max(2f, 2.2f * sc));
+                g.DrawEllipse(outerShadow, ring);
+                g.DrawEllipse(whitePen, ring);
             }
 
             // 2) 锐利 Segoe Fluent Icons 居中矢量图标（带克制单层微影，在任何亮暗壁纸上都晶莹清晰）

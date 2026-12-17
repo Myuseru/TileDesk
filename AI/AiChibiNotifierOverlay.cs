@@ -549,7 +549,7 @@ namespace TileDesk
             g.FillPath(bg, path);
             g.DrawPath(bd, path);
 
-            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+            using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
             g.DrawString(text, font, fg, new RectangleF(px + 2f, py, pillW - 4f, pillH), sf);
         }
 

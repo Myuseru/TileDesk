@@ -12,7 +12,17 @@ namespace TileDesk
     {
         OpenAI,
         Claude,
-        Gemini
+        Gemini,
+        OpenCodeGo
+    }
+
+    /// <summary>OpenCode Go 订阅网关单个模型的路由元数据（拉取模型列表时自动记录）。</summary>
+    public sealed class OcModelInfo
+    {
+        public string Api { get; set; } = "chat-completions"; // chat-completions | messages | responses | generate-content
+        public string BaseUrl { get; set; } = "";
+        public List<string> Efforts { get; set; } = new List<string>();
+        public bool Vision { get; set; }
     }
 
     public sealed class AiProfile
@@ -25,12 +35,14 @@ namespace TileDesk
         public string DefaultModel { get; set; } = "";
         public string SystemPrompt { get; set; } = "";
         public List<string> CachedModels { get; set; } = new List<string>();
+        public Dictionary<string, OcModelInfo> OcModels { get; set; } = new Dictionary<string, OcModelInfo>(StringComparer.OrdinalIgnoreCase);
 
         [JsonIgnore]
         public AiProtocol ProtocolKind
         {
             get
             {
+                if (string.Equals(Protocol, "OpenCodeGo", StringComparison.OrdinalIgnoreCase)) return AiProtocol.OpenCodeGo;
                 if (string.Equals(Protocol, "Claude", StringComparison.OrdinalIgnoreCase)) return AiProtocol.Claude;
                 if (string.Equals(Protocol, "Gemini", StringComparison.OrdinalIgnoreCase)) return AiProtocol.Gemini;
                 return AiProtocol.OpenAI;
@@ -39,6 +51,7 @@ namespace TileDesk
 
         public static string DefaultBaseUrlFor(string protocol)
         {
+            if (string.Equals(protocol, "OpenCodeGo", StringComparison.OrdinalIgnoreCase)) return "https://opencode.ai/zen/go/v1";
             if (string.Equals(protocol, "Claude", StringComparison.OrdinalIgnoreCase)) return "https://api.anthropic.com/v1";
             if (string.Equals(protocol, "Gemini", StringComparison.OrdinalIgnoreCase)) return "https://generativelanguage.googleapis.com/v1beta";
             return "https://api.openai.com/v1";

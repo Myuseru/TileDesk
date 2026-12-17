@@ -771,7 +771,8 @@ namespace TileDesk
             try
             {
                 using var ras = new InMemoryRandomAccessStream();
-                using (var writer = new DataWriter(ras.GetOutputStreamAt(0)))
+                using (var outStream = ras.GetOutputStreamAt(0))
+                using (var writer = new DataWriter(outStream))
                 {
                     writer.WriteBytes(pngBytes);
                     await writer.StoreAsync();

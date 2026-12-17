@@ -100,6 +100,44 @@ namespace TileDesk
         private int npPushQueued;
         private RectangleF prevRect, playRect, nextRect;
         private int hoverBtn = -1; // 0=prev, 1=play, 2=next
+        private int gamepadMediaFocus = -1; // -1=无, 0=prev, 1=play, 2=next
+        private bool gamepadCornerReveal;
+        private volatile bool disposed;
+
+        public bool IsNowPlayingGamepadSelectable =>
+            cfg.showNowPlaying && npHost.Visible && npFadeOpacity > 0.08f && (npMon.Latest?.HasSession ?? false);
+
+        public Rectangle GetNowPlayingScreenRect() => npVisualBounds;
+
+        public void SetGamepadMediaFocus(int btnIndex)
+        {
+            int next = (btnIndex >= 0 && btnIndex <= 2) ? btnIndex : -1;
+            if (gamepadMediaFocus == next) return;
+            gamepadMediaFocus = next;
+            if (next >= 0)
+            {
+                targetNpCtrlReveal = 1f;
+                npCtrlReveal = Math.Max(npCtrlReveal, 0.99f);
+            }
+            lastNpSig = "";
+            RenderNowPlayingIfNeeded();
+            StartHoverRenderLoop();
+        }
+
+        public void SetGamepadCornerReveal(bool reveal)
+        {
+            if (gamepadCornerReveal == reveal) return;
+            gamepadCornerReveal = reveal;
+            if (reveal) targetCornerReveal = 1f;
+            StartHoverRenderLoop();
+        }
+
+        public void TriggerGamepadMedia(int btnIndex)
+        {
+            if (btnIndex == 0) npMon.Previous();
+            else if (btnIndex == 1) npMon.TogglePlayPause();
+            else if (btnIndex == 2) npMon.Next();
+        }
 
         public IntPtr[] OverlayHandles => new[] { clockHost.Handle, npHost.Handle, specHost.Handle };
 
@@ -136,8 +174,8 @@ namespace TileDesk
             hoverPollTimer.Tick += (s, e) => PollHoverZones();
             hoverPollTimer.Start();
 
-            // ~25fps 轻量驱动右下角动态小哈基米（底图云雾与文字全缓存，每帧仅矢量绘制小哈基米 < 0.4ms，遮挡时自动休眠 0% CPU）
-            hakimiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+            // ~16.7fps 轻量驱动右下角动态小哈基米（底图云雾与文字全缓存，柔和低耗，遮挡时自动休眠 0% CPU）
+            hakimiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
             hakimiTimer.Tick += (s, e) => TickHakimiWeather();
             if (cfg.showDeskInfo && cfg.showWeatherHakimi) hakimiTimer.Start();
 
@@ -201,6 +239,9 @@ namespace TileDesk
                         overNp = true;
                 }
             }
+
+            if (gamepadCornerReveal) overRight = true;
+            if (gamepadMediaFocus >= 0) overNp = true;
 
             float nextCorner = overRight ? 1f : 0f;
             float nextNp = overNp ? 1f : 0f;
@@ -318,11 +359,12 @@ namespace TileDesk
 
         private void OnNowPlayingChanged(NowPlayingState _)
         {
+            if (disposed) return;
             if (System.Threading.Interlocked.Exchange(ref npPushQueued, 1) != 0) return;
             uiQueue.TryEnqueue(() =>
             {
                 System.Threading.Interlocked.Exchange(ref npPushQueued, 0);
-                RenderNowPlayingIfNeeded();
+                if (!disposed) RenderNowPlayingIfNeeded();
             });
         }
 
@@ -500,7 +542,7 @@ namespace TileDesk
                 : 0.0;
             int progStep = (int)Math.Round(frac * 200);
             int ctrlStep = (int)Math.Round(npCtrlReveal * 400);
-            string sig = $"{st.Title}|{st.Artist}|{st.Playing}|{lastCoverKey}|{progStep}|{ctrlStep}|{hoverBtn}|{accentColor.ToArgb():X8}|{cfg.npPanelOpacity:0.00}|{cfg.npWidth}|{cfg.npMargin}|{cfg.bottomLift}|{workArea.Left}x{workArea.Bottom}@{dpiScale:0.00}";
+            string sig = $"{st.Title}|{st.Artist}|{st.Playing}|{lastCoverKey}|{progStep}|{ctrlStep}|{hoverBtn}|{gamepadMediaFocus}|{accentColor.ToArgb():X8}|{cfg.npPanelOpacity:0.00}|{cfg.npWidth}|{cfg.npMargin}|{cfg.bottomLift}|{workArea.Left}x{workArea.Bottom}@{dpiScale:0.00}";
             if (sig == lastNpSig && npHost.Visible) return;
             lastNpSig = sig;
 
@@ -629,15 +671,15 @@ namespace TileDesk
                 // 仅在悬停显现进度 > 0.02 时绘制三个矢量控制按钮（随 ctrlEased 平滑渐入渐出）
                 if (ctrlEased > 0.02f)
                 {
-                    DrawMediaButton(g, prevRect, 0, st.Playing, hoverBtn == 0, sc, ctrlEased);
-                    DrawMediaButton(g, playRect, 1, st.Playing, hoverBtn == 1, sc, ctrlEased);
-                    DrawMediaButton(g, nextRect, 2, st.Playing, hoverBtn == 2, sc, ctrlEased);
+                    DrawMediaButton(g, prevRect, 0, st.Playing, hoverBtn == 0 || gamepadMediaFocus == 0, gamepadMediaFocus == 0, sc, ctrlEased);
+                    DrawMediaButton(g, playRect, 1, st.Playing, hoverBtn == 1 || gamepadMediaFocus == 1, gamepadMediaFocus == 1, sc, ctrlEased);
+                    DrawMediaButton(g, nextRect, 2, st.Playing, hoverBtn == 2 || gamepadMediaFocus == 2, gamepadMediaFocus == 2, sc, ctrlEased);
                 }
             });
             npHost.SetVisible(true);
         }
 
-        private void DrawMediaButton(Graphics g, RectangleF rc, int kind, bool playing, bool hovered, float sc, float revealAlpha)
+        private void DrawMediaButton(Graphics g, RectangleF rc, int kind, bool playing, bool hovered, bool gamepadFocused, float sc, float revealAlpha)
         {
             // 与右下角控制按钮同款三段 SmoothStep 径向羽化柔雾（同步主题色底晕，边缘平滑衰减到 Alpha = 0）
             if (kind == 1 || hovered)
@@ -659,6 +701,16 @@ namespace TileDesk
                     Positions = new[] { 0f, 0.45f, 1f }
                 };
                 g.FillPath(pg, gp);
+            }
+
+            if (gamepadFocused)
+            {
+                float inset = 2.5f * sc;
+                var ring = new RectangleF(rc.X + inset, rc.Y + inset, rc.Width - inset * 2, rc.Height - inset * 2);
+                using var outerShadow = new Pen(Color.FromArgb((int)Math.Round(150 * revealAlpha), 0, 0, 0), Math.Max(3.4f, 3.6f * sc));
+                using var whitePen = new Pen(Color.FromArgb((int)Math.Round(250 * revealAlpha), 255, 255, 255), Math.Max(2f, 2.2f * sc));
+                g.DrawEllipse(outerShadow, ring);
+                g.DrawEllipse(whitePen, ring);
             }
 
             float cx = rc.X + rc.Width * 0.5f;
@@ -1392,6 +1444,8 @@ namespace TileDesk
 
         public void Dispose()
         {
+            if (disposed) return;
+            disposed = true;
             uiTimer.Stop();
             specTimer.Stop();
             hoverPollTimer.Stop();

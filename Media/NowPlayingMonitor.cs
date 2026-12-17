@@ -65,12 +65,14 @@ namespace TileDesk
             {
                 mgr = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
                 if (disposed || mgr == null) return;
-                mgr.CurrentSessionChanged += (s, e) => BindSession();
-                mgr.SessionsChanged += (s, e) => BindSession();
+                mgr.CurrentSessionChanged += OnManagerSessionsChanged;
+                mgr.SessionsChanged += OnManagerSessionsChanged;
                 BindSession();
             }
             catch (Exception ex) { Config.LogEvent("SMTC 启动失败: " + ex.Message); }
         }
+
+        private void OnManagerSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, object args) => BindSession();
 
         private void BindSession()
         {
@@ -253,6 +255,7 @@ namespace TileDesk
                 {
                     foreach (int delay in delaysMs)
                     {
+                        if (disposed || ct.IsCancellationRequested || lastCoverKey != expectedKey) return;
                         await Task.Delay(delay, ct);
                         if (disposed || ct.IsCancellationRequested || lastCoverKey != expectedKey) return;
                         RequestRefresh(checkCover: true);
@@ -262,10 +265,10 @@ namespace TileDesk
                 catch { }
                 finally
                 {
-                    if (ReferenceEquals(coverRetryCts, cts)) coverRetryCts = null;
+                    Interlocked.CompareExchange(ref coverRetryCts, null, cts);
                     try { cts.Dispose(); } catch { }
                 }
-            }, ct);
+            });
         }
 
         private void CancelCoverRetry()
@@ -305,10 +308,13 @@ namespace TileDesk
                 using IRandomAccessStreamWithContentType s = await thumbRef.OpenReadAsync();
                 if (s == null || s.Size == 0 || s.Size > 8 * 1024 * 1024) return default;
 
+                // 注意：CsWinRT 的 AsStreamForRead() 适配器在 Dispose 时会关闭底层 WinRT 流 s，
+                // 因此必须保持与 s 同级作用域，避免后续 s.Seek(0) + BitmapDecoder.CreateAsync(s) 抛 ObjectDisposedException！
+                using var srcStream = s.AsStreamForRead();
                 byte[] rawBytes;
                 using (var rawMs = new MemoryStream((int)Math.Min(s.Size, 512 * 1024)))
                 {
-                    await s.AsStreamForRead().CopyToAsync(rawMs);
+                    await srcStream.CopyToAsync(rawMs);
                     rawBytes = rawMs.ToArray();
                 }
                 if (rawBytes.Length <= 32) return default;
@@ -327,8 +333,9 @@ namespace TileDesk
                     encoder.SetSoftwareBitmap(sb);
                     await encoder.FlushAsync();
                     outStream.Seek(0);
+                    using var outRead = outStream.AsStreamForRead();
                     using var pngMs = new MemoryStream();
-                    await outStream.AsStreamForRead().CopyToAsync(pngMs);
+                    await outRead.CopyToAsync(pngMs);
                     byte[] png = pngMs.ToArray();
                     return new ThumbReadResult(true, false, rawSig, png.Length > 32 ? png : rawBytes);
                 }
@@ -387,6 +394,16 @@ namespace TileDesk
         {
             disposed = true;
             CancelCoverRetry();
+            if (mgr != null)
+            {
+                try
+                {
+                    mgr.CurrentSessionChanged -= OnManagerSessionsChanged;
+                    mgr.SessionsChanged -= OnManagerSessionsChanged;
+                }
+                catch { }
+                mgr = null;
+            }
             if (session != null)
             {
                 try

@@ -20,6 +20,8 @@ namespace TileDesk
     /// </summary>
     internal static class AiApiClient
     {
+        private static readonly AsyncLocal<string> OcSession = new AsyncLocal<string>(); // 非 null 即 OpenCode Go 模式（稳定会话 ID）
+
         private static readonly object HttpLock = new object();
         private static HttpClient cachedHttp;
         private static string cachedProxySig;
@@ -268,10 +270,15 @@ namespace TileDesk
             if (string.IsNullOrEmpty(apiKey)) return (false, new List<string>(), "请先填写 API 密钥");
 
             string baseUrl = CleanBaseUrl(profile);
+            if (profile.ProtocolKind == AiProtocol.OpenCodeGo)
+            {
+                baseUrl = NormalizeOpenCodeGoUrl(baseUrl, forModels: true);
+                profile.BaseUrl = baseUrl;
+            }
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, BuildModelsUrl(profile.ProtocolKind, baseUrl, apiKey));
-                ApplyAuthHeaders(req, profile.ProtocolKind, apiKey);
+                ApplyAuthHeaders(req, profile.ProtocolKind == AiProtocol.OpenCodeGo ? AiProtocol.OpenAI : profile.ProtocolKind, apiKey);
 
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(TimeSpan.FromSeconds(20));
@@ -280,7 +287,9 @@ namespace TileDesk
                 if (!resp.IsSuccessStatusCode)
                     return (false, new List<string>(), FormatHttpError((int)resp.StatusCode, body));
 
-                var models = ParseModelList(profile.ProtocolKind, body);
+                var models = profile.ProtocolKind == AiProtocol.OpenCodeGo
+                    ? ParseOpenCodeGoModels(profile, body)
+                    : ParseModelList(profile.ProtocolKind, body);
                 if (models.Count == 0)
                     return (false, models, "接口返回成功，但未解析到可用模型");
 
@@ -302,6 +311,13 @@ namespace TileDesk
         private static void ApplyAuthHeaders(HttpRequestMessage req, AiProtocol protocol, string apiKey)
         {
             req.Headers.UserAgent.ParseAdd($"TileDesk/{AppVersion.Text}");
+            string ocSession = OcSession.Value;
+            if (ocSession != null)
+            {
+                // OpenCode Go 网关要求为每个对话携带稳定的 x-opencode-session，否则返回 MissingSessionID；Bearer 与各原生头同时发送以兼容各路由
+                req.Headers.TryAddWithoutValidation("x-opencode-session", ocSession);
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            }
             if (protocol == AiProtocol.OpenAI)
             {
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
@@ -316,6 +332,157 @@ namespace TileDesk
                 req.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
             }
         }
+
+        /// <summary>
+        /// 解析 OpenCode Go /models：仅保留 chat 类型模型，并为每个模型记录首选可用协议（chat-completions / messages / responses / generate-content）
+        /// 及其专属 base_url、支持的推理强度档位，调用时按模型自动路由。
+        /// </summary>
+        private static List<string> ParseOpenCodeGoModels(AiProfile profile, string json)
+        {
+            var infos = new Dictionary<string, OcModelInfo>(StringComparer.OrdinalIgnoreCase);
+            var ids = new List<string>();
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                return ids;
+
+            string[] supported = { "chat-completions", "messages", "responses", "generate-content" };
+            foreach (var m in data.EnumerateArray())
+            {
+                string id = m.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                string type = m.TryGetProperty("type", out var tEl) ? (tEl.GetString() ?? "chat") : "chat";
+                if (!string.Equals(type, "chat", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!m.TryGetProperty("api", out var api) || api.ValueKind != JsonValueKind.Object) continue;
+
+                string rec = m.TryGetProperty("recommended_api", out var rEl) ? (rEl.GetString() ?? "") : "";
+                var order = new List<string>();
+                if (Array.IndexOf(supported, rec) >= 0) order.Add(rec);
+                foreach (var k in supported) if (!order.Contains(k)) order.Add(k);
+
+                string chosen = null, baseUrl = null;
+                foreach (var k in order)
+                {
+                    if (api.TryGetProperty(k, out var node) && node.ValueKind == JsonValueKind.Object &&
+                        node.TryGetProperty("base_url", out var buEl) && !string.IsNullOrWhiteSpace(buEl.GetString()))
+                    {
+                        chosen = k;
+                        baseUrl = buEl.GetString().Trim().TrimEnd('/');
+                        break;
+                    }
+                }
+                if (chosen == null) continue;
+
+                var info = new OcModelInfo { Api = chosen, BaseUrl = baseUrl };
+                if (m.TryGetProperty("capabilities", out var caps) && caps.ValueKind == JsonValueKind.Object &&
+                    caps.TryGetProperty("reasoning", out var rs) && rs.ValueKind == JsonValueKind.Object &&
+                    rs.TryGetProperty("effort", out var ef) && ef.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var e in ef.EnumerateArray())
+                    {
+                        string s = e.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) info.Efforts.Add(s.Trim().ToLowerInvariant());
+                    }
+                }
+                if (m.TryGetProperty("modalities", out var mod) && mod.ValueKind == JsonValueKind.Object &&
+                    mod.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var x in inp.EnumerateArray())
+                        if ((x.GetString() ?? "").StartsWith("image/", StringComparison.OrdinalIgnoreCase)) { info.Vision = true; break; }
+                }
+
+                infos[id] = info;
+                ids.Add(id);
+            }
+
+            profile.OcModels = infos;
+            ids.Sort(StringComparer.OrdinalIgnoreCase);
+            return ids;
+        }
+
+        private static string MapOpenCodeGoEffort(string effort, OcModelInfo info)
+        {
+            string e = (effort ?? "Off").Trim().ToLowerInvariant();
+            if (e != "low" && e != "medium" && e != "high") return "Off";
+            if (info == null || info.Efforts.Count == 0) return "Off";
+
+            string[] want = e == "low" ? new[] { "low", "minimal" }
+                          : e == "medium" ? new[] { "medium", "high" }
+                          : new[] { "high", "xhigh", "max" };
+            foreach (var w in want) if (info.Efforts.Contains(w)) return w;
+            return e == "low" ? info.Efforts[0] : (e == "high" ? info.Efforts[info.Efforts.Count - 1] : info.Efforts[info.Efforts.Count / 2]);
+        }
+
+        /// <summary>
+        /// OpenCode 官方按量计费端点（/zen/v1、/inference/openai/v1 等）与 Go 订阅端点（/zen/go/v1、/inference/go/...）
+        /// 仅差一个 /go/ 路径段；只要选了 OpenCode Go 订阅协议且域名是 opencode.ai，自动归正到 Go 订阅路由，避免误扣余额报 HTTP 402。
+        /// </summary>
+        private static string NormalizeOpenCodeGoUrl(string url, bool forModels)
+        {
+            string s = (url ?? "").Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(s)) return "https://opencode.ai/zen/go/v1";
+            if (!Uri.TryCreate(s, UriKind.Absolute, out Uri uri)) return s;
+            if (!uri.Host.Equals("opencode.ai", StringComparison.OrdinalIgnoreCase) &&
+                !uri.Host.EndsWith(".opencode.ai", StringComparison.OrdinalIgnoreCase))
+                return s;
+
+            string path = uri.AbsolutePath.TrimEnd('/');
+            if (forModels)
+            {
+                if (path.IndexOf("/go/", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    !path.EndsWith("/go", StringComparison.OrdinalIgnoreCase))
+                    return $"{uri.Scheme}://{uri.Authority}/zen/go/v1";
+                return s;
+            }
+
+            if (path.StartsWith("/inference/openai", StringComparison.OrdinalIgnoreCase))
+                return $"{uri.Scheme}://{uri.Authority}/inference/go/openai{path.Substring("/inference/openai".Length)}";
+            if (path.StartsWith("/inference/anthropic", StringComparison.OrdinalIgnoreCase))
+                return $"{uri.Scheme}://{uri.Authority}/inference/go/anthropic{path.Substring("/inference/anthropic".Length)}";
+            if (path.StartsWith("/inference/google", StringComparison.OrdinalIgnoreCase))
+                return $"{uri.Scheme}://{uri.Authority}/inference/go/google{path.Substring("/inference/google".Length)}";
+            if (path.Equals("/zen/v1", StringComparison.OrdinalIgnoreCase))
+                return $"{uri.Scheme}://{uri.Authority}/zen/go/v1";
+            return s;
+        }
+
+        private static async Task StreamOpenCodeGoAsync(
+            AiProfile profile, string apiKey, string model, string effort, string systemPrompt,
+            IReadOnlyList<AiMessage> history, Action<string> onThinking, Action<string> onText,
+            string sessionId, CancellationToken ct)
+        {
+            profile.OcModels.TryGetValue(model, out OcModelInfo info);
+            string api = info?.Api ?? "chat-completions";
+            string rawBu = !string.IsNullOrWhiteSpace(info?.BaseUrl)
+                ? info.BaseUrl
+                : "https://opencode.ai/inference/go/openai/v1";
+            string bu = NormalizeOpenCodeGoUrl(rawBu, forModels: false);
+            string eff = MapOpenCodeGoEffort(effort, info);
+
+            OcSession.Value = string.IsNullOrWhiteSpace(sessionId) ? Guid.NewGuid().ToString("N") : sessionId;
+            try
+            {
+                switch (api)
+                {
+                    case "messages":
+                        await StreamClaudeAsync(bu, apiKey, model, eff == "Off" ? "Off" : effort, systemPrompt, history, false, onThinking, onText, ct);
+                        break;
+                    case "generate-content":
+                        await StreamGeminiAsync(bu, apiKey, model, eff == "Off" ? "Off" : effort, systemPrompt, history, false, onThinking, onText, ct);
+                        break;
+                    case "responses":
+                        bool ok = await TryStreamOpenAiResponsesAsync(bu, apiKey, model, eff, systemPrompt, history, OpenAiVendor.Generic, onThinking, onText, ct, withSearchTools: false);
+                        if (!ok) throw new InvalidOperationException("OpenCode Go 网关未找到该模型的 /responses 端点，请重新拉取模型列表后再试");
+                        break;
+                    default:
+                        await StreamOpenAiChatCompletionsAsync(bu, apiKey, model, eff, systemPrompt, history, false, OpenAiVendor.Generic, onThinking, onText, ct);
+                        break;
+                }
+            }
+            finally { OcSession.Value = null; }
+        }
+
+        private static bool IsEffortToken(string eff) =>
+            eff == "minimal" || eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh" || eff == "max";
 
         private static List<string> ParseModelList(AiProtocol protocol, string json)
         {
@@ -374,7 +541,8 @@ namespace TileDesk
             Action<string> onThinkingDelta,
             Action<string> onTextDelta,
             CancellationToken ct,
-            bool enableWebSearch = false)
+            bool enableWebSearch = false,
+            string sessionId = null)
         {
             if (profile == null) throw new InvalidOperationException("请先选择一个 API 接口方案");
             string apiKey = AiDataStore.UnprotectSecret(profile.EncryptedApiKey).Trim();
@@ -383,6 +551,12 @@ namespace TileDesk
 
             string baseUrl = CleanBaseUrl(profile);
             string effort = (reasoningEffort ?? "Off").Trim();
+
+            if (profile.ProtocolKind == AiProtocol.OpenCodeGo)
+            {
+                await StreamOpenCodeGoAsync(profile, apiKey, model.Trim(), effort, systemPrompt, history, onThinkingDelta, onTextDelta, sessionId, ct);
+                return;
+            }
 
             switch (profile.ProtocolKind)
             {
@@ -445,7 +619,8 @@ namespace TileDesk
         /// </summary>
         private static async Task<bool> TryStreamOpenAiResponsesAsync(
             string baseUrl, string apiKey, string model, string effort, string systemPrompt,
-            IReadOnlyList<AiMessage> history, OpenAiVendor vendor, Action<string> onThinking, Action<string> onText, CancellationToken ct)
+            IReadOnlyList<AiMessage> history, OpenAiVendor vendor, Action<string> onThinking, Action<string> onText, CancellationToken ct,
+            bool withSearchTools = true)
         {
             var inputItems = new List<object>();
             foreach (var m in history)
@@ -486,17 +661,20 @@ namespace TileDesk
                     p["instructions"] = systemPrompt.Trim();
 
                 string eff = effort.ToLowerInvariant();
-                if (eff == "low" || eff == "medium" || eff == "high")
+                if (IsEffortToken(eff))
                     p["reasoning"] = new Dictionary<string, object> { ["effort"] = eff, ["summary"] = "auto" };
 
-                var tools = new List<object> { new Dictionary<string, object> { ["type"] = "web_search" } };
-                if (includeXSearch)
-                    tools.Add(new Dictionary<string, object> { ["type"] = "x_search" });
-                p["tools"] = tools;
+                if (withSearchTools)
+                {
+                    var tools = new List<object> { new Dictionary<string, object> { ["type"] = "web_search" } };
+                    if (includeXSearch)
+                        tools.Add(new Dictionary<string, object> { ["type"] = "x_search" });
+                    p["tools"] = tools;
+                }
                 return p;
             }
 
-            bool tryXSearch = vendor == OpenAiVendor.Grok;
+            bool tryXSearch = withSearchTools && vendor == OpenAiVendor.Grok;
             HttpResponseMessage resp = null;
             try
             {
@@ -619,7 +797,7 @@ namespace TileDesk
                 };
 
                 string eff = effort.ToLowerInvariant();
-                if (eff == "low" || eff == "medium" || eff == "high")
+                if (IsEffortToken(eff))
                     p["reasoning_effort"] = eff;
 
                 if (enableWebSearch)
@@ -889,7 +1067,9 @@ namespace TileDesk
             }
 
             string cleanModel = model.StartsWith("models/", StringComparison.OrdinalIgnoreCase) ? model.Substring(7) : model;
-            string url = $"{baseUrl}/models/{Uri.EscapeDataString(cleanModel)}:streamGenerateContent?alt=sse&key={Uri.EscapeDataString(apiKey)}";
+            string url = OcSession.Value != null
+                ? $"{baseUrl}/models/{Uri.EscapeDataString(cleanModel)}:streamGenerateContent?alt=sse"
+                : $"{baseUrl}/models/{Uri.EscapeDataString(cleanModel)}:streamGenerateContent?alt=sse&key={Uri.EscapeDataString(apiKey)}";
 
             HttpResponseMessage resp = null;
             try

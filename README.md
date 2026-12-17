@@ -6,10 +6,10 @@
 
 > ✨ **本项目全部代码均由哈基米（Gemini）输出** ✨
 
-[![Version](https://img.shields.io/badge/Release-v5.1.0-7C9EFF?style=flat-square)](https://github.com/Myuseru/TileDesk/releases/tag/v5.1.0)
+[![Version](https://img.shields.io/badge/Release-v5.2.0-7C9EFF?style=flat-square)](https://github.com/Myuseru/TileDesk/releases/tag/v5.2.0)
 [![Platform](https://img.shields.io/badge/Windows-11%20x64-60CDFF?style=flat-square)](https://github.com/Myuseru/TileDesk)
 [![Engine](https://img.shields.io/badge/WinUI%203-DirectComposition%20GPU-A78BFA?style=flat-square)](https://github.com/Myuseru/TileDesk)
-[![Single EXE](https://img.shields.io/badge/Package-Pure%20Single%20EXE-34D399?style=flat-square)](https://github.com/Myuseru/TileDesk/releases/tag/v5.1.0)
+[![Single EXE](https://img.shields.io/badge/Package-Pure%20Single%20EXE-34D399?style=flat-square)](https://github.com/Myuseru/TileDesk/releases/tag/v5.2.0)
 
 <br />
 
@@ -145,7 +145,7 @@ powershell -ExecutionPolicy Bypass -File .\publish.ps1
 ```text
 TileDesk/
 ├─ App.xaml / App.xaml.cs          # WinUI 3 应用入口（纯 C# 资源加载，零 xbf/pri 外部依赖）
-├─ Version.cs                      # 统一版本号（5.1.0）
+├─ Version.cs                      # 统一版本号（5.2.0）
 ├─ TileDesk.csproj                 # 主项目配置（内嵌图标、底图、Chibi 资源与 TAP 自动预构建）
 ├─ publish.ps1                     # 一键单文件发布脚本
 ├─ docs/                           # README 动态演示 SVG 动画
@@ -169,6 +169,7 @@ TileDesk/
 │  ├─ AcrylicHelper.cs             # WinUI 3 DesktopAcrylicBackdrop 控制器
 │  ├─ SystemIntegration.cs         # 原生桌面图标显隐与开机自启管理
 │  ├─ UpdateService.cs             # GitHub Release 自动更新检测与热替换更新引擎
+│  ├─ GamepadNavService.cs         # Xbox / 掌机 XInput 全界面免鼠导航服务
 │  └─ Clock.cs                     # 高精度单调时钟
 ├─ Wall/
 │  └─ TileWallWindow.xaml.cs       # GPU 磁贴墙主窗口、拖拽分组与窗口区域裁剪
@@ -186,6 +187,8 @@ TileDesk/
 │  ├─ TileCardFactory.cs           # 磁贴分组缩略与 Composition 硬件弹簧工厂
 │  ├─ DragPreviewWindow.cs         # 跨层拖拽跟随预览浮窗
 │  ├─ InputDialogWindow.cs         # 原生亚克力输入弹窗
+│  ├─ GamepadHintHud.cs            # 智能避让焦点的手柄操作提示胶囊浮层
+│  ├─ SvgIconPack.cs               # 24 款现代双色 SVG 简洁系统图标集与选图器
 │  └─ TrayIconHost.cs              # 系统托盘图标与右键菜单宿主
 └─ TaskbarTap/                     # 独立编译并内嵌的 Win11 任务栏 XAML TAP 组件
    ├─ TileDeskTaskbarTap.csproj

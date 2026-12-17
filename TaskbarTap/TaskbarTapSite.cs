@@ -89,12 +89,15 @@ namespace TileDesk.TaskbarTap
             public IntPtr OrigWndProc;
             public WndProcDelegate WndProcRef;
             public readonly HashSet<ulong> Handles = new HashSet<ulong>();
+            public readonly HashSet<ulong> ThemeHandles = new HashSet<ulong>();
         }
 
         private const int WCA_ACCENT_POLICY = 19;
         private const int GWLP_WNDPROC = -4;
         private static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
+        private const string MsgWindowTitle = "TileDeskV5TapMsgHost";
         private const uint WM_APP_RESTORE = 0x8000 + 0x41;
+        private const uint WM_APP_SET_THEME = 0x8000 + 0x42; // wParam: 0=Default(Clear), 1=Light(黑字), 2=Dark(白字)
         private const uint WM_SETTINGCHANGE = 0x001A;
         private const uint WM_THEMECHANGED = 0x031A;
         private const uint WM_DWMCOMPOSITIONCHANGED = 0x031E;
@@ -119,9 +122,13 @@ namespace TileDesk.TaskbarTap
         private readonly Dictionary<ulong, string> typeMap = new Dictionary<ulong, string>();
         private readonly Dictionary<uint, UiThreadRestoreSlot> uiThreadSlots = new Dictionary<uint, UiThreadRestoreSlot>();
         private readonly Dictionary<ulong, uint> handleToTid = new Dictionary<ulong, uint>();
+        private readonly List<UiThreadRestoreSlot> retainedSlots = new List<UiThreadRestoreSlot>(); // 防止解绑超时期间 WndProc 委托被 GC 回收
 
         private uint opacityPropIdx = uint.MaxValue;
-        private ulong zeroDoubleHandle;
+        private string elementThemeTypeName;
+        private int appliedThemeMode; // 0=系统默认(Clear), 1=Light(黑字), 2=Dark(白字)
+        private bool loggedThemeReadback;
+        private long lastThemeErrLogMs;
         private Thread watchThread;
         private int detachStarted;
 
@@ -217,13 +224,17 @@ namespace TileDesk.TaskbarTap
                         {
                             handleToTid.Remove(element.Handle);
                             if (uiThreadSlots.TryGetValue(oldTid, out var oldSlot))
+                            {
                                 oldSlot.Handles.Remove(element.Handle);
+                                oldSlot.ThemeHandles.Remove(element.Handle);
+                            }
                         }
                     }
                     return;
                 }
 
                 bool shouldHide = false;
+                bool isThemeRoot = false;
                 lock (sync)
                 {
                     parentMap[element.Handle] = relation.Parent;
@@ -234,12 +245,20 @@ namespace TileDesk.TaskbarTap
                     {
                         shouldHide = true;
                     }
+                    else if (IsTaskbarThemeTargetType(typeName))
+                    {
+                        isThemeRoot = true;
+                    }
                 }
 
-                // 关键：仅在 OnVisualTreeChange 原生 UI 线程中执行一次透明化，绝不跨线程高频调用！
+                // 关键：仅在 OnVisualTreeChange 原生 UI 线程中执行，绝不跨线程高频调用！
                 if (shouldHide)
                 {
                     HideElementOnUiThread(element.Handle, elemName);
+                }
+                else if (isThemeRoot)
+                {
+                    RegisterThemeRootOnUiThread(element.Handle, typeName);
                 }
             }
             catch (Exception ex)
@@ -265,6 +284,23 @@ namespace TileDesk.TaskbarTap
             return false;
         }
 
+        private static bool IsTaskbarThemeTargetType(string typeName)
+        {
+            if (string.IsNullOrEmpty(typeName)) return false;
+            return typeName.IndexOf("TaskbarFrame", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("Taskbar.TaskbarView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("Taskbar.ExperienceToggleButton", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("Taskbar.SearchBoxButton", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("SystemTrayFrame", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("SystemTray.SystemTrayView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("SystemTray.ChevronIconView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("SystemTray.OmniButton", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("SystemTray.NotifyIconView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("SystemTray.IconView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("SystemTray.TextIconContent", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   typeName.IndexOf("SystemTray.Stack", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private void HideElementOnUiThread(ulong handle, string elemName)
         {
             lock (sync)
@@ -275,12 +311,12 @@ namespace TileDesk.TaskbarTap
                     if (opacityPropIdx == uint.MaxValue) opacityPropIdx = FindPropertyIndexLocked(handle, "Opacity");
 
                     // 铁律：绝不覆写 Fill 属性，完整保留 Win11 原生 AcrylicBrush；仅将 Opacity 置 0 实现零破坏全透明！
+                    // 每次现场 CreateInstance 避免系统切主题后缓存句柄失效（0x80070490）
                     if (opacityPropIdx != uint.MaxValue)
                     {
-                        if (zeroDoubleHandle == 0)
-                            zeroDoubleHandle = CreatePrimitiveLocked("Windows.Foundation.Double", "0");
-                        if (zeroDoubleHandle != 0)
-                            vts.SetProperty(handle, zeroDoubleHandle, opacityPropIdx);
+                        ulong zeroHandle = CreatePrimitiveLocked("Windows.Foundation.Double", "0");
+                        if (zeroHandle != 0)
+                            vts.SetProperty(handle, zeroHandle, opacityPropIdx);
                     }
 
                     uint tid = GetCurrentThreadId();
@@ -289,6 +325,8 @@ namespace TileDesk.TaskbarTap
                     {
                         slot.Handles.Add(handle);
                         handleToTid[handle] = tid;
+                        // 沿祖先链补录 TaskbarFrame / SystemTrayFrame，避免某些节点先于 BackgroundFill 加入时漏录
+                        CollectThemeAncestorsLocked(handle, slot, tid);
                     }
                     Log($"已透明化任务栏节点: {elemName} (Handle=0x{handle:X}, TID={tid})");
                     if (elemName == "BackgroundFill")
@@ -301,15 +339,72 @@ namespace TileDesk.TaskbarTap
             }
         }
 
+        private void RegisterThemeRootOnUiThread(ulong handle, string typeName)
+        {
+            int curMode = 0;
+            IVisualTreeService localVts = null;
+            bool added = false;
+            lock (sync)
+            {
+                if (shuttingDown || vts == null) return;
+                uint tid = GetCurrentThreadId();
+                UiThreadRestoreSlot slot = EnsureUiThreadSlotLocked(tid);
+                if (slot != null && slot.ThemeHandles.Add(handle))
+                {
+                    handleToTid[handle] = tid;
+                    added = true;
+                    curMode = appliedThemeMode;
+                    localVts = vts;
+                    // 同时登记 TaskbarFrame / SystemTrayFrame 的直接父根容器（覆盖顶部/任务栏级 ThemeResource 继承链）
+                    if ((typeName.IndexOf("TaskbarFrame", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         typeName.IndexOf("SystemTrayFrame", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                        parentMap.TryGetValue(handle, out ulong parentH) && parentH != 0 &&
+                        typeMap.TryGetValue(parentH, out string pt) &&
+                        !string.IsNullOrEmpty(pt) &&
+                        pt.IndexOf("DesktopWindowXamlSource", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        if (slot.ThemeHandles.Add(parentH))
+                            handleToTid[parentH] = tid;
+                    }
+                    if (typeName.IndexOf("Frame", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        typeName.IndexOf("TaskbarView", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        Log($"已登记任务栏主题根节点: {typeName} (Handle=0x{handle:X}, TID={tid})");
+                    }
+                }
+            }
+            // 系统切主题或动态重建托盘/任务栏子节点时，立即补齐当前目标主题
+            if (added && curMode != 0 && localVts != null)
+            {
+                try { ApplyThemeToSingleNodeOnUiThread(localVts, handle, curMode, forceClearFirst: false); } catch { }
+            }
+        }
+
+        private void CollectThemeAncestorsLocked(ulong handle, UiThreadRestoreSlot slot, uint tid)
+        {
+            ulong cur = handle;
+            for (int depth = 0; depth < 32; depth++)
+            {
+                if (!parentMap.TryGetValue(cur, out ulong p) || p == 0) break;
+                if (typeMap.TryGetValue(p, out string t) && IsTaskbarThemeTargetType(t))
+                {
+                    if (slot.ThemeHandles.Add(p))
+                        handleToTid[p] = tid;
+                }
+                cur = p;
+            }
+        }
+
         private UiThreadRestoreSlot EnsureUiThreadSlotLocked(uint tid)
         {
             if (uiThreadSlots.TryGetValue(tid, out var existing))
                 return existing;
 
+            IntPtr msgHwnd = IntPtr.Zero;
             try
             {
-                IntPtr msgHwnd = CreateWindowExW(
-                    0, "STATIC", "TileDeskTapRestore", 0,
+                msgHwnd = CreateWindowExW(
+                    0, "STATIC", MsgWindowTitle, 0,
                     0, 0, 0, 0, HWND_MESSAGE, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                 if (msgHwnd == IntPtr.Zero) return null;
 
@@ -321,35 +416,177 @@ namespace TileDesk.TaskbarTap
                         RestoreSlotOnUiThread(slot);
                         return IntPtr.Zero;
                     }
+                    if (msg == WM_APP_SET_THEME)
+                    {
+                        int mode = unchecked((int)wParam.ToInt64());
+                        bool ok = ApplyThemeOnUiThread(slot, mode);
+                        return new IntPtr(ok ? 1 : 0);
+                    }
                     return CallWindowProc(slot.OrigWndProc, hwnd, msg, wParam, lParam);
                 };
                 IntPtr procPtr = Marshal.GetFunctionPointerForDelegate(slot.WndProcRef);
                 slot.OrigWndProc = SetWindowLongPtr(msgHwnd, GWLP_WNDPROC, procPtr);
+                if (slot.OrigWndProc == IntPtr.Zero)
+                {
+                    DestroyWindow(msgHwnd);
+                    return null;
+                }
                 uiThreadSlots[tid] = slot;
                 return slot;
             }
             catch (Exception ex)
             {
+                if (msgHwnd != IntPtr.Zero) try { DestroyWindow(msgHwnd); } catch { }
                 Log($"创建 UI 线程还原窗口失败 (TID={tid}): " + ex.Message);
                 return null;
             }
         }
 
-        /// <summary>严格在任务栏原生 XAML UI 线程（STA）中调用 ClearProperty 还原节点，绝不跨线程触碰 IVisualTreeService。</summary>
+        /// <summary>严格在 Explorer 原生 XAML UI 线程上动态切换任务栏 RequestedTheme（0=Clear回归系统原生, 1=Light黑字, 2=Dark白字）。</summary>
+        private bool ApplyThemeOnUiThread(UiThreadRestoreSlot slot, int mode)
+        {
+            IVisualTreeService localVts;
+            ulong[] themeHandles;
+            lock (sync)
+            {
+                if (shuttingDown || vts == null) return false;
+                localVts = vts;
+                themeHandles = new ulong[slot.ThemeHandles.Count];
+                slot.ThemeHandles.CopyTo(themeHandles);
+            }
+            if (themeHandles.Length == 0) return false;
+
+            int updated = 0;
+            List<ulong> staleHandles = null;
+            for (int i = 0; i < themeHandles.Length; i++)
+            {
+                ulong h = themeHandles[i];
+                try
+                {
+                    if (ApplyThemeToSingleNodeOnUiThread(localVts, h, mode, forceClearFirst: mode != 0))
+                        updated++;
+                }
+                catch (COMException cex) when ((uint)cex.ErrorCode == 0x80070490)
+                {
+                    // 节点已被 Explorer 回收（如切换主题或托盘刷新），静默清理僵尸句柄避免反复报错
+                    staleHandles ??= new List<ulong>();
+                    staleHandles.Add(h);
+                }
+                catch (Exception ex)
+                {
+                    long now = Environment.TickCount64;
+                    if (now - lastThemeErrLogMs >= 5000)
+                    {
+                        lastThemeErrLogMs = now;
+                        Log($"切换任务栏 RequestedTheme({mode}) 失败 (0x{h:X}): " + ex.Message);
+                    }
+                }
+            }
+
+            if (staleHandles != null)
+            {
+                lock (sync)
+                {
+                    for (int i = 0; i < staleHandles.Count; i++)
+                    {
+                        slot.ThemeHandles.Remove(staleHandles[i]);
+                        handleToTid.Remove(staleHandles[i]);
+                    }
+                }
+            }
+
+            if (updated > 0 && appliedThemeMode != mode)
+            {
+                appliedThemeMode = mode;
+                Log($"UI 线程 (TID={slot.ThreadId}) 已切换任务栏文字主题 -> {(mode == 1 ? "Light(黑字)" : mode == 2 ? "Dark(白字)" : "Default(跟随系统)")} ({updated}/{themeHandles.Length})");
+            }
+            return updated > 0;
+        }
+
+        private bool ApplyThemeToSingleNodeOnUiThread(IVisualTreeService localVts, ulong h, int mode, bool forceClearFirst)
+        {
+            uint propIdx = FindPropertyIndexAndTypeOnUiThread(localVts, h, "RequestedTheme", out string valType, out _);
+            if (propIdx == uint.MaxValue) return false;
+
+            if (mode == 0)
+            {
+                localVts.ClearProperty(h, propIdx);
+                return true;
+            }
+
+            if (forceClearFirst)
+            {
+                try { localVts.ClearProperty(h, propIdx); } catch { }
+            }
+
+            string enumType = !string.IsNullOrWhiteSpace(valType) ? valType : (elementThemeTypeName ?? "Windows.UI.Xaml.ElementTheme");
+            elementThemeTypeName = enumType;
+            string expectedName = mode == 1 ? "Light" : "Dark";
+            string numericFallback = mode == 1 ? "1" : "2";
+
+            if (!TrySetEnumProperty(localVts, h, propIdx, enumType, expectedName))
+                return false;
+
+            // 回读真实生效值：若某 Win11 Build 的 CreateInstance 不识别枚举名而静默退回 Default(0)，自动改用整数字符串 "1"/"2" 重试！
+            FindPropertyIndexAndTypeOnUiThread(localVts, h, "RequestedTheme", out _, out string readBack);
+            bool matched = !string.IsNullOrEmpty(readBack) &&
+                (readBack.IndexOf(expectedName, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 string.Equals(readBack.Trim(), numericFallback, StringComparison.Ordinal));
+
+            if (!matched)
+            {
+                bool numOk = TrySetEnumProperty(localVts, h, propIdx, enumType, numericFallback);
+                FindPropertyIndexAndTypeOnUiThread(localVts, h, "RequestedTheme", out _, out string readBack2);
+                bool matched2 = numOk && !string.IsNullOrEmpty(readBack2) &&
+                    (readBack2.IndexOf(expectedName, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     string.Equals(readBack2.Trim(), numericFallback, StringComparison.Ordinal));
+                if (!loggedThemeReadback)
+                {
+                    loggedThemeReadback = true;
+                    Log($"RequestedTheme 枚举自适应诊断: Type={enumType}, 名称回读={readBack ?? "null"}, 数值回读={readBack2 ?? "null"}, 生效={matched2}");
+                }
+                return matched2;
+            }
+            else if (!loggedThemeReadback)
+            {
+                loggedThemeReadback = true;
+                Log($"RequestedTheme 枚举回读验证通过: Type={enumType}, Value={readBack}");
+            }
+            return true;
+        }
+
+        private static bool TrySetEnumProperty(IVisualTreeService localVts, ulong h, uint propIdx, string enumType, string valStr)
+        {
+            ulong valHandle = 0;
+            IntPtr bt = Marshal.StringToBSTR(enumType);
+            IntPtr bv = Marshal.StringToBSTR(valStr);
+            try { valHandle = localVts.CreateInstance(new BSTR(bt), new BSTR(bv)); }
+            finally { Marshal.FreeBSTR(bt); Marshal.FreeBSTR(bv); }
+
+            if (valHandle == 0) return false;
+            localVts.SetProperty(h, valHandle, propIdx);
+            return true;
+        }
+
+        /// <summary>严格在任务栏原生 XAML UI 线程（STA）中调用 ClearProperty 还原节点与主题，绝不跨线程触碰 IVisualTreeService。</summary>
         private void RestoreSlotOnUiThread(UiThreadRestoreSlot slot)
         {
             IVisualTreeService localVts;
             ulong[] handles;
+            ulong[] themeHandles;
             lock (sync)
             {
                 localVts = vts;
                 handles = new ulong[slot.Handles.Count];
                 slot.Handles.CopyTo(handles);
                 slot.Handles.Clear();
+                themeHandles = new ulong[slot.ThemeHandles.Count];
+                slot.ThemeHandles.CopyTo(themeHandles);
+                slot.ThemeHandles.Clear();
             }
 
             int restored = 0;
-            if (localVts != null && handles.Length > 0)
+            if (localVts != null)
             {
                 for (int i = 0; i < handles.Length; i++)
                 {
@@ -367,6 +604,19 @@ namespace TileDesk.TaskbarTap
                     {
                         Log($"UI 线程还原节点失败 (0x{h:X}): " + ex.Message);
                     }
+                }
+
+                // 同步还原所有被登记主题节点的 RequestedTheme（多 UI 线程 slot 下逐一清理，防止首个 slot 清零全局标记导致后续漏清理）
+                for (int i = 0; i < themeHandles.Length; i++)
+                {
+                    ulong h = themeHandles[i];
+                    try
+                    {
+                        uint propIdx = FindPropertyIndexOnUiThread(localVts, h, "RequestedTheme");
+                        if (propIdx != uint.MaxValue)
+                            localVts.ClearProperty(h, propIdx);
+                    }
+                    catch { }
                 }
             }
 
@@ -386,18 +636,50 @@ namespace TileDesk.TaskbarTap
         }
 
         private static uint FindPropertyIndexOnUiThread(IVisualTreeService service, ulong handle, string targetName)
+            => FindPropertyIndexAndTypeOnUiThread(service, handle, targetName, out _, out _);
+
+        private static uint FindPropertyIndexAndTypeOnUiThread(IVisualTreeService service, ulong handle, string targetName, out string valueType, out string currentValue)
         {
+            valueType = null;
+            currentValue = null;
             PropertyChainSource* sources = null;
             PropertyChainValue* values = null;
             uint srcCount = 0, valCount = 0;
             try
             {
                 service.GetPropertyValuesChain(handle, out srcCount, &sources, out valCount, &values);
+                uint fallbackIdx = uint.MaxValue;
+                string fallbackType = null;
+                string fallbackVal = null;
                 for (uint i = 0; i < valCount; i++)
                 {
                     string propName = values[i].PropertyName.ToString();
                     if (string.Equals(propName, targetName, StringComparison.Ordinal))
-                        return values[i].Index;
+                    {
+                        string t = values[i].Type.ToString();
+                        if (string.IsNullOrWhiteSpace(t))
+                            t = values[i].ValueType.ToString();
+                        string v = values[i].Value.ToString();
+                        // 优先返回未被覆盖（当前生效）的属性链节点；全部被覆盖时回退首条
+                        if (!values[i].Overridden)
+                        {
+                            valueType = t;
+                            currentValue = v;
+                            return values[i].Index;
+                        }
+                        if (fallbackIdx == uint.MaxValue)
+                        {
+                            fallbackIdx = values[i].Index;
+                            fallbackType = t;
+                            fallbackVal = v;
+                        }
+                    }
+                }
+                if (fallbackIdx != uint.MaxValue)
+                {
+                    valueType = fallbackType;
+                    currentValue = fallbackVal;
+                    return fallbackIdx;
                 }
             }
             catch { }
@@ -507,7 +789,11 @@ namespace TileDesk.TaskbarTap
                     if (stopEvt == null) Thread.Sleep(1500);
                     try
                     {
-                        if (System.Diagnostics.Process.GetProcessesByName("TileDesk").Length == 0) break;
+                        var procs = System.Diagnostics.Process.GetProcessesByName("TileDesk");
+                        int count = procs.Length;
+                        for (int i = 0; i < procs.Length; i++)
+                            try { procs[i].Dispose(); } catch { }
+                        if (count == 0) break;
                     }
                     catch { }
                 }
@@ -528,6 +814,7 @@ namespace TileDesk.TaskbarTap
             lock (sync)
             {
                 shuttingDown = true;
+                appliedThemeMode = 0;
                 slots = new UiThreadRestoreSlot[uiThreadSlots.Count];
                 uiThreadSlots.Values.CopyTo(slots, 0);
                 uiThreadSlots.Clear();
@@ -547,7 +834,12 @@ namespace TileDesk.TaskbarTap
                     }
                     else if (slot.MessageHwnd != IntPtr.Zero)
                     {
-                        SendMessageTimeout(slot.MessageHwnd, WM_APP_RESTORE, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 1500, out _);
+                        IntPtr res = SendMessageTimeout(slot.MessageHwnd, WM_APP_RESTORE, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 1500, out _);
+                        if (res == IntPtr.Zero && slot.MessageHwnd != IntPtr.Zero)
+                        {
+                            // 若 UI 线程卡死超时导致窗口未销毁，保留 slot 强引用防止 WndProc 委托被 GC 回收
+                            lock (sync) { retainedSlots.Add(slot); }
+                        }
                     }
                 }
                 catch (Exception ex)
