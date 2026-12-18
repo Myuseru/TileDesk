@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -34,11 +35,14 @@ namespace TileDesk
         }
     }
 
-    /// <summary>原生 WinRT SMTC 事件驱动媒体监控（.NET 8 原生 async/await，零轮询）。</summary>
+    /// <summary>原生 WinRT SMTC 多会话事件驱动监控 + 网易云音乐无 SMTC 原生兜底适配。</summary>
     internal sealed class NowPlayingMonitor : IDisposable
     {
         private GlobalSystemMediaTransportControlsSessionManager mgr;
         private GlobalSystemMediaTransportControlsSession session;
+        private readonly List<GlobalSystemMediaTransportControlsSession> watchedSessions = new List<GlobalSystemMediaTransportControlsSession>();
+        private readonly object bindLock = new object();
+
         private int version;
         private int coverVersion;
         private bool disposed;
@@ -46,6 +50,17 @@ namespace TileDesk
         private string lastCoverRawSig = "";
         private string prevTrackCoverRawSig = "";
         private byte[] lastCoverBytes;
+
+        // 网易云音乐无 SMTC 原生兜底状态（仅在无播放中 SMTC 会话时按需激活）
+        private readonly NetEaseFallbackMonitor netEaseFallback = new NetEaseFallbackMonitor();
+        private Timer fallbackTimer;
+        private int fallbackBusy;
+        private volatile bool usingNetEaseFallback;
+        private IntPtr netEaseHwnd;
+        private string netEaseTrackKey = "";
+        private bool netEasePlaying;
+        private TimeSpan netEaseDuration;
+        private CancellationTokenSource netEaseCoverCts;
 
         // 串行化刷新 + 合并短时间突发事件，彻底消除切歌并发竞态覆盖
         private readonly SemaphoreSlim refreshGate = new SemaphoreSlim(1, 1);
@@ -64,61 +79,162 @@ namespace TileDesk
             try
             {
                 mgr = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
-                if (disposed || mgr == null) return;
-                mgr.CurrentSessionChanged += OnManagerSessionsChanged;
-                mgr.SessionsChanged += OnManagerSessionsChanged;
-                BindSession();
+                if (disposed) return;
+                if (mgr != null)
+                {
+                    mgr.CurrentSessionChanged += OnManagerSessionsChanged;
+                    mgr.SessionsChanged += OnManagerSessionsChanged;
+                    BindSession();
+                }
             }
             catch (Exception ex) { Config.LogEvent("SMTC 启动失败: " + ex.Message); }
+
+            if (!disposed)
+            {
+                // 1.4s 轻量兜底巡检：有正在播放的 SMTC 会话时 1 行直接返回（0 开销）；否则探测网易云客户端
+                fallbackTimer = new Timer(_ => PollNetEaseFallback(), null, 600, 1400);
+            }
         }
 
         private void OnManagerSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, object args) => BindSession();
 
-        private void BindSession()
+        private void OnOtherSessionPlaybackChanged(GlobalSystemMediaTransportControlsSession s, object args)
         {
-            if (disposed || mgr == null) return;
+            if (disposed) return;
             try
             {
-                if (session != null)
-                {
-                    try
-                    {
-                        session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
-                        session.PlaybackInfoChanged -= OnPlaybackOrTimelineChanged;
-                        session.TimelinePropertiesChanged -= OnPlaybackOrTimelineChanged;
-                    }
-                    catch { }
-                }
-
-                session = mgr.GetCurrentSession();
-                if (session == null)
-                {
-                    var all = mgr.GetSessions();
-                    if (all != null && all.Count > 0) session = all[0];
-                }
-
-                if (session != null)
-                {
-                    session.MediaPropertiesChanged += OnMediaPropertiesChanged;
-                    session.PlaybackInfoChanged += OnPlaybackOrTimelineChanged;
-                    session.TimelinePropertiesChanged += OnPlaybackOrTimelineChanged;
-                    RequestRefresh(checkCover: true);
-                }
-                else
-                {
-                    CancelCoverRetry();
-                    lastCoverKey = "";
-                    lastCoverRawSig = "";
-                    prevTrackCoverRawSig = "";
-                    lastCoverBytes = null;
-                    Publish(new NowPlayingState { Version = ++version });
-                }
+                var pb = s?.GetPlaybackInfo();
+                if (pb?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing && !ReferenceEquals(s, session))
+                    BindSession();
             }
             catch { }
         }
 
-        private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession s, object args) => RequestRefresh(checkCover: true);
-        private void OnPlaybackOrTimelineChanged(GlobalSystemMediaTransportControlsSession s, object args) => RequestRefresh(checkCover: false);
+        private static GlobalSystemMediaTransportControlsSession SelectBestSession(
+            GlobalSystemMediaTransportControlsSession current,
+            IReadOnlyList<GlobalSystemMediaTransportControlsSession> all)
+        {
+            static bool IsPlaying(GlobalSystemMediaTransportControlsSession s)
+            {
+                try { return s?.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing; }
+                catch { return false; }
+            }
+
+            if (current != null && IsPlaying(current)) return current;
+
+            if (all != null && all.Count > 0)
+            {
+                for (int i = 0; i < all.Count; i++)
+                {
+                    if (IsPlaying(all[i])) return all[i];
+                }
+            }
+
+            if (current != null) return current;
+            return (all != null && all.Count > 0) ? all[0] : null;
+        }
+
+        private void BindSession()
+        {
+            if (disposed || mgr == null) return;
+            lock (bindLock)
+            {
+                if (disposed || mgr == null) return;
+                try
+                {
+                    UnbindWatchedSessionsLocked();
+                    if (session != null)
+                    {
+                        try
+                        {
+                            session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                            session.PlaybackInfoChanged -= OnPlaybackOrTimelineChanged;
+                            session.TimelinePropertiesChanged -= OnPlaybackOrTimelineChanged;
+                        }
+                        catch { }
+                    }
+
+                    var current = mgr.GetCurrentSession();
+                    IReadOnlyList<GlobalSystemMediaTransportControlsSession> all = null;
+                    try { all = mgr.GetSessions(); } catch { }
+
+                    session = SelectBestSession(current, all);
+
+                    if (all != null)
+                    {
+                        for (int i = 0; i < all.Count; i++)
+                        {
+                            var s = all[i];
+                            if (s == null || ReferenceEquals(s, session)) continue;
+                            try
+                            {
+                                s.PlaybackInfoChanged += OnOtherSessionPlaybackChanged;
+                                watchedSessions.Add(s);
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (session != null)
+                    {
+                        session.MediaPropertiesChanged += OnMediaPropertiesChanged;
+                        session.PlaybackInfoChanged += OnPlaybackOrTimelineChanged;
+                        session.TimelinePropertiesChanged += OnPlaybackOrTimelineChanged;
+                        if (IsSessionPlaying(session) && usingNetEaseFallback)
+                        {
+                            usingNetEaseFallback = false;
+                            CancelNetEaseCover();
+                        }
+                        if (!usingNetEaseFallback)
+                            RequestRefresh(checkCover: true);
+                    }
+                    else if (!usingNetEaseFallback)
+                    {
+                        CancelCoverRetry();
+                        lastCoverKey = "";
+                        lastCoverRawSig = "";
+                        prevTrackCoverRawSig = "";
+                        lastCoverBytes = null;
+                        Publish(new NowPlayingState { Version = ++version });
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private void UnbindWatchedSessionsLocked()
+        {
+            for (int i = 0; i < watchedSessions.Count; i++)
+            {
+                try { watchedSessions[i].PlaybackInfoChanged -= OnOtherSessionPlaybackChanged; } catch { }
+            }
+            watchedSessions.Clear();
+        }
+
+        private static bool IsSessionPlaying(GlobalSystemMediaTransportControlsSession s)
+        {
+            if (s == null) return false;
+            try { return s.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing; }
+            catch { return false; }
+        }
+
+        private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession s, object args)
+        {
+            if (usingNetEaseFallback && !IsSessionPlaying(s)) return;
+            RequestRefresh(checkCover: true);
+        }
+
+        private void OnPlaybackOrTimelineChanged(GlobalSystemMediaTransportControlsSession s, object args)
+        {
+            if (IsSessionPlaying(s) && usingNetEaseFallback)
+            {
+                usingNetEaseFallback = false;
+                CancelNetEaseCover();
+                RequestRefresh(checkCover: true);
+                return;
+            }
+            if (!usingNetEaseFallback) RequestRefresh(checkCover: false);
+        }
 
         private void RequestRefresh(bool checkCover)
         {
@@ -157,7 +273,7 @@ namespace TileDesk
         private async Task RefreshStateCoreAsync(bool forceCheckCover)
         {
             var cur = session;
-            if (disposed || cur == null) return;
+            if (disposed || cur == null || usingNetEaseFallback) return;
             try
             {
                 var media = await cur.TryGetMediaPropertiesAsync();
@@ -358,17 +474,222 @@ namespace TileDesk
             return $"{data.Length}:{h:X16}";
         }
 
+        private void PollNetEaseFallback(bool ignoreSilenceGrace = false)
+        {
+            if (disposed || Interlocked.CompareExchange(ref fallbackBusy, 1, 0) != 0) return;
+            try
+            {
+                // 只要原生 SMTC 有正在播放的会话，完全以原生 SMTC 为准（0 额外开销）
+                if (IsSessionPlaying(session))
+                {
+                    if (usingNetEaseFallback)
+                    {
+                        usingNetEaseFallback = false;
+                        netEaseHwnd = IntPtr.Zero;
+                        netEaseTrackKey = "";
+                        CancelNetEaseCover();
+                        RequestRefresh(checkCover: true);
+                    }
+                    return;
+                }
+
+                if (netEaseFallback.TryProbe(out NetEaseTrackInfo ncm, ignoreSilenceGrace))
+                {
+                    // 若存在暂停中的 SMTC 会话，仅在网易云正在真实出声播放（或已处于网易云模式）时接管
+                    if (session != null && !ncm.Playing && !usingNetEaseFallback)
+                        return;
+
+                    string key = ncm.Title + "|" + ncm.Artist;
+                    bool entered = !usingNetEaseFallback;
+                    bool trackChanged = entered || !string.Equals(key, netEaseTrackKey, StringComparison.Ordinal);
+                    bool stateChanged = trackChanged || ncm.Playing != netEasePlaying;
+
+                    usingNetEaseFallback = true;
+                    netEaseHwnd = ncm.Hwnd;
+                    netEasePlaying = ncm.Playing;
+
+                    if (trackChanged)
+                    {
+                        CancelCoverRetry();
+                        CancelNetEaseCover();
+                        netEaseTrackKey = key;
+                        netEaseDuration = TimeSpan.Zero;
+                        lastCoverKey = key;
+                        lastCoverRawSig = "";
+                        prevTrackCoverRawSig = "";
+                        if (lastCoverBytes != null) { lastCoverBytes = null; coverVersion++; }
+                        ScheduleNetEaseCoverFetch(ncm.Title, ncm.Artist, key);
+                    }
+
+                    if (stateChanged)
+                        PublishNetEaseState(ncm.Title, ncm.Artist, ncm.Playing, key);
+                }
+                else if (usingNetEaseFallback)
+                {
+                    usingNetEaseFallback = false;
+                    netEaseHwnd = IntPtr.Zero;
+                    netEaseTrackKey = "";
+                    netEasePlaying = false;
+                    netEaseDuration = TimeSpan.Zero;
+                    netEaseFallback.ResetAudioGrace();
+                    CancelNetEaseCover();
+
+                    if (session != null)
+                    {
+                        RequestRefresh(checkCover: true);
+                    }
+                    else
+                    {
+                        lastCoverKey = "";
+                        lastCoverRawSig = "";
+                        prevTrackCoverRawSig = "";
+                        lastCoverBytes = null;
+                        Publish(new NowPlayingState { Version = ++version });
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref fallbackBusy, 0);
+            }
+        }
+
+        private void PublishNetEaseState(string title, string artist, bool playing, string key)
+        {
+            Publish(new NowPlayingState
+            {
+                HasSession = true,
+                Title = title,
+                Artist = artist,
+                Playing = playing,
+                Position = TimeSpan.Zero,
+                Duration = netEaseDuration,
+                SampledAt = DateTime.Now,
+                CanPrev = true,
+                CanNext = true,
+                CanPlay = true,
+                CanPause = true,
+                CoverBytes = lastCoverBytes,
+                CoverKey = key,
+                CoverVersion = coverVersion,
+                Version = ++version
+            });
+        }
+
+        private void ScheduleNetEaseCoverFetch(string title, string artist, string expectedKey)
+        {
+            CancelNetEaseCover();
+            if (disposed || string.IsNullOrWhiteSpace(title)) return;
+            var cts = new CancellationTokenSource();
+            netEaseCoverCts = cts;
+            CancellationToken ct = cts.Token;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    int[] delays = { 0, 1800 };
+                    foreach (int delay in delays)
+                    {
+                        if (delay > 0) await Task.Delay(delay, ct);
+                        if (disposed || ct.IsCancellationRequested || !usingNetEaseFallback || netEaseTrackKey != expectedKey) return;
+
+                        var (cover, dur) = await NetEaseFallbackMonitor.TryFetchCoverAndDurationAsync(title, artist, ct);
+                        if (disposed || ct.IsCancellationRequested || !usingNetEaseFallback || netEaseTrackKey != expectedKey) return;
+
+                        bool updated = false;
+                        if (dur > TimeSpan.Zero && dur != netEaseDuration)
+                        {
+                            netEaseDuration = dur;
+                            updated = true;
+                        }
+                        if (cover != null && cover.Length > 32)
+                        {
+                            lastCoverBytes = cover;
+                            lastCoverRawSig = ComputeRawSig(cover);
+                            coverVersion++;
+                            updated = true;
+                        }
+                        if (updated)
+                            PublishNetEaseState(title, artist, netEasePlaying, expectedKey);
+
+                        if (cover != null && cover.Length > 32) return;
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch { }
+                finally
+                {
+                    Interlocked.CompareExchange(ref netEaseCoverCts, null, cts);
+                    try { cts.Dispose(); } catch { }
+                }
+            });
+        }
+
+        private void CancelNetEaseCover()
+        {
+            var cts = Interlocked.Exchange(ref netEaseCoverCts, null);
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+            }
+        }
+
+        private void DispatchNetEaseCommand(NetEaseMediaAction action)
+        {
+            IntPtr h = netEaseHwnd;
+            string beforeKey = netEaseTrackKey;
+            bool beforePlaying = netEasePlaying;
+
+            if (action == NetEaseMediaAction.PlayPause)
+                netEaseFallback.ResetAudioGrace();
+
+            NetEaseFallbackMonitor.SendMediaCommand(h, action, sendGlobalKeyFallback: false);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(420);
+                    if (disposed || !usingNetEaseFallback) return;
+                    PollNetEaseFallback(ignoreSilenceGrace: action == NetEaseMediaAction.PlayPause);
+
+                    // 若定向 WM_APPCOMMAND 未被该客户端版本响应，且无其他 SMTC 正在播放，轻发一次系统媒体键兜底
+                    bool unchanged = action == NetEaseMediaAction.PlayPause
+                        ? (netEasePlaying == beforePlaying)
+                        : string.Equals(netEaseTrackKey, beforeKey, StringComparison.Ordinal);
+                    if (unchanged && !IsSessionPlaying(session))
+                    {
+                        if (action == NetEaseMediaAction.PlayPause) netEaseFallback.ResetAudioGrace();
+                        NetEaseFallbackMonitor.SendMediaCommand(IntPtr.Zero, action, sendGlobalKeyFallback: true);
+                        await Task.Delay(420);
+                        if (!disposed) PollNetEaseFallback(ignoreSilenceGrace: action == NetEaseMediaAction.PlayPause);
+                    }
+                }
+                catch { }
+            });
+        }
+
         private void Publish(NowPlayingState st)
         {
             Latest = st;
             try { Changed?.Invoke(st); } catch { }
         }
 
-        public async void TogglePlayPause() { try { if (session != null) await session.TryTogglePlayPauseAsync(); } catch { } }
+        public async void TogglePlayPause()
+        {
+            try
+            {
+                if (usingNetEaseFallback) { DispatchNetEaseCommand(NetEaseMediaAction.PlayPause); return; }
+                if (session != null) await session.TryTogglePlayPauseAsync();
+            }
+            catch { }
+        }
         public async void Previous()
         {
             try
             {
+                if (usingNetEaseFallback) { DispatchNetEaseCommand(NetEaseMediaAction.Previous); return; }
                 if (session != null)
                 {
                     await session.TrySkipPreviousAsync();
@@ -381,6 +702,7 @@ namespace TileDesk
         {
             try
             {
+                if (usingNetEaseFallback) { DispatchNetEaseCommand(NetEaseMediaAction.Next); return; }
                 if (session != null)
                 {
                     await session.TrySkipNextAsync();
@@ -393,27 +715,34 @@ namespace TileDesk
         public void Dispose()
         {
             disposed = true;
+            try { fallbackTimer?.Dispose(); } catch { }
+            fallbackTimer = null;
             CancelCoverRetry();
-            if (mgr != null)
+            CancelNetEaseCover();
+            lock (bindLock)
             {
-                try
+                UnbindWatchedSessionsLocked();
+                if (mgr != null)
                 {
-                    mgr.CurrentSessionChanged -= OnManagerSessionsChanged;
-                    mgr.SessionsChanged -= OnManagerSessionsChanged;
+                    try
+                    {
+                        mgr.CurrentSessionChanged -= OnManagerSessionsChanged;
+                        mgr.SessionsChanged -= OnManagerSessionsChanged;
+                    }
+                    catch { }
+                    mgr = null;
                 }
-                catch { }
-                mgr = null;
-            }
-            if (session != null)
-            {
-                try
+                if (session != null)
                 {
-                    session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
-                    session.PlaybackInfoChanged -= OnPlaybackOrTimelineChanged;
-                    session.TimelinePropertiesChanged -= OnPlaybackOrTimelineChanged;
+                    try
+                    {
+                        session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                        session.PlaybackInfoChanged -= OnPlaybackOrTimelineChanged;
+                        session.TimelinePropertiesChanged -= OnPlaybackOrTimelineChanged;
+                    }
+                    catch { }
+                    session = null;
                 }
-                catch { }
-                session = null;
             }
             try { refreshGate.Dispose(); } catch { }
         }
