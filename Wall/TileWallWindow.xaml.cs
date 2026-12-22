@@ -416,6 +416,12 @@ namespace TileDesk
 
         private IntPtr WallSubclassProc(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam, UIntPtr id, IntPtr data)
         {
+            if (TrayIconHost.WM_TASKBAR_CREATED != 0 && msg == TrayIconHost.WM_TASKBAR_CREATED)
+            {
+                DispatcherQueue.TryEnqueue(() => trayIcon?.ReAdd());
+                return IntPtr.Zero;
+            }
+
             if (msg == TrayIconHost.WM_TRAY_CALLBACK)
             {
                 int ev = unchecked((int)lParam.ToInt64()) & 0xFFFF;

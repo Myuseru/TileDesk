@@ -46,7 +46,13 @@ namespace TileDesk
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessageW(string lpString);
+
+        public static readonly uint WM_TASKBAR_CREATED = RegisterWindowMessageW("TaskbarCreated");
+
         private readonly IntPtr hwnd;
+        private readonly string tip;
         private IntPtr hIcon;
         private bool added;
 
@@ -72,10 +78,17 @@ namespace TileDesk
         public TrayIconHost(IntPtr ownerHwnd, string tooltip)
         {
             hwnd = ownerHwnd;
+            tip = tooltip ?? "TileDesk";
             string icoPath = EnsureAppIconFile();
             if (!string.IsNullOrEmpty(icoPath) && File.Exists(icoPath))
                 hIcon = LoadImageW(IntPtr.Zero, icoPath, IMAGE_ICON, 32, 32, LR_LOADFROMFILE | LR_DEFAULTSIZE);
 
+            ReAdd();
+        }
+
+        /// <summary>explorer.exe 重启重建任务栏时响应 TaskbarCreated 消息重新挂载托盘图标。</summary>
+        public void ReAdd()
+        {
             var nid = new NOTIFYICONDATA
             {
                 cbSize = Marshal.SizeOf(typeof(NOTIFYICONDATA)),
@@ -84,7 +97,7 @@ namespace TileDesk
                 uFlags = NIF_MESSAGE | NIF_TIP | (hIcon != IntPtr.Zero ? NIF_ICON : 0u),
                 uCallbackMessage = WM_TRAY_CALLBACK,
                 hIcon = hIcon,
-                szTip = tooltip ?? "TileDesk"
+                szTip = tip
             };
             added = Shell_NotifyIconW(NIM_ADD, ref nid);
         }

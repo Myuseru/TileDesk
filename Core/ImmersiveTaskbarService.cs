@@ -196,6 +196,7 @@ namespace TileDesk
         {
             public IntPtr TaskbarHwnd;
             public IntPtr Monitor;
+            public bool IsPrimary;
             public LayeredOverlayHost Backdrop;
             public bool IsTopBar;
             public RECT BarRect;
@@ -217,6 +218,11 @@ namespace TileDesk
             public bool HasDesktopRef;
             public long DesktopRefSampleMs;
             public readonly byte[] DesktopRefStrip = new byte[StripZones * 3];
+            public readonly byte[] WallpaperBarStrip = new byte[StripZones * 3];
+            public string WallpaperCacheKey;
+            public bool HasWallpaperBarStrip;
+            public long LastLiveWpCheckMs;
+            public bool CachedLiveWp;
             public readonly byte[] WaitBaseStrip = new byte[StripZones * 3];
             public readonly byte[] WaitLastStrip = new byte[StripZones * 3];
             public readonly byte[] TempStrip = new byte[StripZones * 3];
@@ -298,6 +304,9 @@ namespace TileDesk
         private bool hasSysThemeBaseline;
         private bool sysTaskbarUsesLightTheme;
         private int currentTapThemeMode = -1; // -1=未同步, 0=Default(跟随系统), 1=Light(黑字), 2=Dark(白字)
+        private int pendingTapThemeMode = -1;
+        private long pendingTapThemeSinceMs;
+        private const long ThemeDebounceMs = 340;
         private bool tapThemeSupported;
         private bool tapInjecting;
         private bool active;
@@ -374,40 +383,62 @@ namespace TileDesk
             return sysTaskbarUsesLightTheme;
         }
 
-        /// <summary>根据任务栏背后实际采样色带亮度与 Windows 系统主题自动切换任务栏黑/白字（滞回防抖）。</summary>
-        private void SyncTaskbarForegroundContrast(byte[] stripRgb, bool isDesktopClear)
+        /// <summary>根据任务栏背后实际采样色带亮度与 Windows 系统主题自动切换任务栏黑/白字（滞回 + 持续稳定防抖）。</summary>
+        private void SyncTaskbarForegroundContrast(BarState bar, byte[] stripRgb, bool isDesktopClear, bool immediate = false)
         {
-            if (stripRgb == null || stripRgb.Length < 3) return;
+            // shortcut: 多屏共享单套 TAP RequestedTheme，仅由主任务栏驱动以防跨屏互掐，需独立副屏主题时再按屏映射 XAML 根
+            if (bar == null || !bar.IsPrimary || stripRgb == null || stripRgb.Length < 3) return;
             float luma = ComputeStripLuma(stripRgb);
             bool sysLight = IsSystemTaskbarLightTheme(out bool sysChanged);
             if (sysChanged)
             {
                 currentTapThemeMode = -1;
+                pendingTapThemeMode = -1;
                 tapThemeSupported = true;
+                immediate = true;
             }
 
             // 当前生效的文字主题极性：true=黑字(Light)，false=白字(Dark)
             bool curIsLightTheme = currentTapThemeMode == 1 || ((currentTapThemeMode == 0 || currentTapThemeMode < 0) && sysLight);
-            // 滞回防抖（对齐 WCAG 对比度平衡点）：白字态 >= 0.52 切黑字，黑字态 <= 0.42 切白字
-            bool wantLightTheme = curIsLightTheme ? (luma > 0.42f) : (luma >= 0.52f);
+            // 滞回防抖（对齐 WCAG 对比度平衡点）：白字态 >= 0.55 切黑字，黑字态 <= 0.40 切白字
+            bool wantLightTheme = curIsLightTheme ? (luma > 0.40f) : (luma >= 0.55f);
 
             // 铁律：期望极性与系统原生主题一致时发送 0 (ClearProperty 回归系统默认)，
             // 确保任务栏图标、托盘收纳按钮与弹出托盘 100% 跟随原生浅/深色主题；
             // 仅当背景亮度与系统主题反差冲突时（如浅色系统配深色壁纸、或深色系统配浅色壁纸），才覆写 RequestedTheme！
             int targetMode = (wantLightTheme == sysLight) ? 0 : (wantLightTheme ? 1 : 2);
 
-            if (injectedExplorerPid != 0)
+            if (injectedExplorerPid == 0) return;
+
+            if (targetMode == currentTapThemeMode && tapThemeSupported)
             {
-                if (targetMode != currentTapThemeMode || !tapThemeSupported)
+                pendingTapThemeMode = -1;
+                return;
+            }
+
+            // 运行期动态采样须连续稳定保持同一目标极性 >= 450ms，彻底过滤白屏加载/弹窗掠过等单帧瞬态闪烁
+            if (!immediate && currentTapThemeMode >= 0 && tapThemeSupported)
+            {
+                long now = Environment.TickCount64;
+                if (pendingTapThemeMode != targetMode)
                 {
-                    if (TrySendTapTheme(targetMode))
-                    {
-                        currentTapThemeMode = targetMode;
-                        tapThemeSupported = true;
-                        return;
-                    }
-                    tapThemeSupported = false;
+                    pendingTapThemeMode = targetMode;
+                    pendingTapThemeSinceMs = now;
+                    return;
                 }
+                if (now - pendingTapThemeSinceMs < ThemeDebounceMs)
+                    return;
+            }
+
+            if (TrySendTapTheme(targetMode))
+            {
+                currentTapThemeMode = targetMode;
+                pendingTapThemeMode = -1;
+                tapThemeSupported = true;
+            }
+            else
+            {
+                tapThemeSupported = false;
             }
         }
 
@@ -499,6 +530,7 @@ namespace TileDesk
             tapRetryCount = 0;
             nextTapRetryMs = 0;
             currentTapThemeMode = -1;
+            pendingTapThemeMode = -1;
             tapThemeSupported = false;
             InstallWinEventHooks();
             DiscoverTaskbars();
@@ -526,6 +558,7 @@ namespace TileDesk
             catch { }
             injectedExplorerPid = 0;
             currentTapThemeMode = -1;
+            pendingTapThemeMode = -1;
             tapThemeSupported = false;
 
             foreach (var b in bars.Values)
@@ -654,6 +687,7 @@ namespace TileDesk
                                     injectedExplorerPid = pid;
                                     tapRetryCount = 0;
                                     currentTapThemeMode = -1;
+                                    pendingTapThemeMode = -1;
                                     Config.LogEvent($"Win11 任务栏 XAML TAP 全透明生效 (PID={pid}, Conn={i})");
                                     uiQueue.TryEnqueue(() => { if (!disposed && active) EvaluateStates(forceSample: true); });
                                     return;
@@ -764,13 +798,16 @@ namespace TileDesk
                     st = new BarState
                     {
                         TaskbarHwnd = h,
+                        IsPrimary = (h == primary),
                         Backdrop = applyTransparent ? new LayeredOverlayHost(clickThrough: true, topMost: true) : null
                     };
                     bars[h] = st;
                 }
-                else if (applyTransparent && st.Backdrop == null)
+                else
                 {
-                    st.Backdrop = new LayeredOverlayHost(clickThrough: true, topMost: true);
+                    st.IsPrimary = (h == primary);
+                    if (applyTransparent && st.Backdrop == null)
+                        st.Backdrop = new LayeredOverlayHost(clickThrough: true, topMost: true);
                 }
                 st.Monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
                 if (Native.GetWindowRect(h, out RECT tr))
@@ -785,9 +822,7 @@ namespace TileDesk
                 }
                 if (applyTransparent)
                 {
-                    // 每 ~1.2s 轻量化保活一次全透明 Accent（零模糊 0% CPU），防止 Explorer 刷新系统托盘时悄悄把任务栏底色重置偏暗
-                    ApplyAccent(h, AccentState.ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0x00000000);
-                    st.AccentClearedOnce = true;
+                    EnsureTransparentAccent(h, st);
                 }
             }
         }
@@ -851,24 +886,55 @@ namespace TileDesk
             if (sysThemeChanged)
             {
                 currentTapThemeMode = -1;
+                pendingTapThemeMode = -1;
                 tapThemeSupported = true;
                 forceSample = true;
                 foreach (var bar in bars.Values)
                 {
                     bar.LastSampleMs = 0;
+                    bar.AccentClearedOnce = false;
                     if (IsWindow(bar.TaskbarHwnd))
                         ApplyAccent(bar.TaskbarHwnd, AccentState.ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0x00000000);
                 }
             }
 
             var maxWinByMonitor = new Dictionary<IntPtr, IntPtr>();
+            var fullscreenMonitors = new HashSet<IntPtr>();
+            int rectSz = Marshal.SizeOf(typeof(RECT));
             Native.EnumWindows((h, lp) =>
             {
-                if (!IsWindowVisible(h) || IsIconic(h) || !IsZoomed(h)) return true;
+                if (!IsWindowVisible(h) || IsIconic(h)) return true;
                 IntPtr mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-                if (mon == IntPtr.Zero || maxWinByMonitor.ContainsKey(mon)) return true;
-                if (IsIgnoredShellWindow(h)) return true;
-                maxWinByMonitor[mon] = h;
+                if (mon == IntPtr.Zero) return true;
+                bool zoomed = IsZoomed(h);
+                if (zoomed)
+                {
+                    if (maxWinByMonitor.ContainsKey(mon) || fullscreenMonitors.Contains(mon)) return true;
+                    if (IsIgnoredShellWindow(h)) return true;
+                    GetWindowThreadProcessId(h, out uint zpid);
+                    if (zpid == selfPid) return true;
+                    if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int zc, sizeof(int)) == 0 && zc != 0) return true;
+                    if (IsFullscreenCoveringMonitor(h, mon, rectSz, isZoomed: true))
+                    {
+                        fullscreenMonitors.Add(mon);
+                        return true;
+                    }
+                    maxWinByMonitor[mon] = h;
+                    return true;
+                }
+
+                // 同步检测无边框全屏游戏 / 全屏视频 / F11 浏览器（IsZoomed=false 但盖住整屏及任务栏），避免后台抓屏导致任务栏闪色
+                if (!fullscreenMonitors.Contains(mon) && !maxWinByMonitor.ContainsKey(mon))
+                {
+                    GetWindowThreadProcessId(h, out uint pid);
+                    if (pid == selfPid) return true;
+                    int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                    if ((ex & (Native.WS_EX_TOOLWINDOW | Native.WS_EX_TRANSPARENT)) != 0) return true;
+                    if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return true;
+                    if (IsIgnoredShellWindow(h)) return true;
+                    if (IsFullscreenCoveringMonitor(h, mon, rectSz, isZoomed: false))
+                        fullscreenMonitors.Add(mon);
+                }
                 return true;
             }, IntPtr.Zero);
 
@@ -877,6 +943,18 @@ namespace TileDesk
 
             foreach (var b in bars.Values)
             {
+                if (fullscreenMonitors.Contains(b.Monitor))
+                {
+                    b.TargetMaximized = false;
+                    b.MaxHwnd = IntPtr.Zero;
+                    b.WaitingWindowLand = false;
+                    b.PendingResampleMs = 0;
+                    b.TargetProgress = 0f;
+                    b.CurProgress = 0f;
+                    b.Backdrop?.SetVisible(false);
+                    continue;
+                }
+
                 bool hasMax = maxWinByMonitor.TryGetValue(b.Monitor, out IntPtr maxHwnd);
                 bool stateChanged = hasMax != b.TargetMaximized;
                 b.TargetMaximized = hasMax;
@@ -912,31 +990,24 @@ namespace TileDesk
                     {
                         b.WavePhase = (++waveSeed * 1.51f) % 6.283f;
                         b.WaveProfile = null;
-                        // 窗口退出最大化动画结束后（+320ms）记一次桌面接缝基线色带，供下次落位侦测使用
+                        // 窗口退出最大化动画结束后（+320ms）刷新一次桌面基线色带
                         b.DesktopRefSampleMs = now + 320;
                     }
                     else if (!b.HasDesktopRef && b.CurProgress <= 0.004f)
                     {
-                        if (TrySampleSeamStrip(b, b.DesktopRefStrip))
-                        {
-                            b.HasDesktopRef = true;
-                            SyncTaskbarForegroundContrast(b.DesktopRefStrip, isDesktopClear: true);
-                        }
+                        b.LastSampleMs = now;
+                        SyncDesktopClearContrast(b, now, immediate: true);
                     }
                     else if (b.DesktopRefSampleMs > 0 && now >= b.DesktopRefSampleMs && b.CurProgress <= 0.004f)
                     {
                         b.DesktopRefSampleMs = 0;
-                        if (TrySampleSeamStrip(b, b.DesktopRefStrip))
-                        {
-                            b.HasDesktopRef = true;
-                            SyncTaskbarForegroundContrast(b.DesktopRefStrip, isDesktopClear: true);
-                        }
+                        b.LastSampleMs = now;
+                        SyncDesktopClearContrast(b, now, immediate: true);
                     }
-                    else if (b.HasDesktopRef && b.CurProgress <= 0.004f && now - b.LastSampleMs >= 1500)
+                    else if (b.HasDesktopRef && b.CurProgress <= 0.004f && (forceSample || now - b.LastSampleMs >= 1500))
                     {
                         b.LastSampleMs = now;
-                        if (TrySampleSeamStrip(b, b.DesktopRefStrip))
-                            SyncTaskbarForegroundContrast(b.DesktopRefStrip, isDesktopClear: true);
+                        SyncDesktopClearContrast(b, now, immediate: false);
                     }
                     b.WaitingWindowLand = false;
                     b.PendingResampleMs = 0;
@@ -963,7 +1034,7 @@ namespace TileDesk
 
                     if (gotStrip)
                     {
-                        SyncTaskbarForegroundContrast(b.TempStrip, isDesktopClear: false);
+                        SyncTaskbarForegroundContrast(b, b.TempStrip, isDesktopClear: false, immediate: false);
                         CalcStripDiff(b.TempStrip, b.DstStrip, out int meanDiff, out int maxDiff);
                         if (b.CurProgress < 0.05f)
                         {
@@ -1083,7 +1154,7 @@ namespace TileDesk
                             UnblendStrip(b.PrevStrip, b.DesktopRefStrip, b.TargetWindowAlpha);
                         Buffer.BlockCopy(b.PrevStrip, 0, b.DstStrip, 0, b.PrevStrip.Length);
                     }
-                    SyncTaskbarForegroundContrast(b.DstStrip, isDesktopClear: false);
+                    SyncTaskbarForegroundContrast(b, b.DstStrip, isDesktopClear: false, immediate: true);
                     b.ColorWave = 1.0f;
                     b.LastSampleMs = now;
                     b.PendingResampleMs = 0;
@@ -1319,6 +1390,292 @@ namespace TileDesk
                 b.TaskbarHwnd,
                 0, 0, 0, 0,
                 Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOREDRAW);
+        }
+
+        private static void EnsureTransparentAccent(IntPtr hwnd, BarState st)
+        {
+            if (st.AccentClearedOnce)
+            {
+                try
+                {
+                    var policy = new AccentPolicy();
+                    int size = Marshal.SizeOf(typeof(AccentPolicy));
+                    IntPtr ptr = Marshal.AllocHGlobal(size);
+                    try
+                    {
+                        Marshal.StructureToPtr(policy, ptr, false);
+                        var data = new WindowCompositionAttributeData { Attribute = WCA_ACCENT_POLICY, Data = ptr, SizeOfData = size };
+                        if (GetWindowCompositionAttribute(hwnd, ref data) != 0)
+                        {
+                            policy = Marshal.PtrToStructure<AccentPolicy>(ptr);
+                            if (policy.AccentState == AccentState.ACCENT_ENABLE_TRANSPARENTGRADIENT && policy.GradientColor == 0)
+                                return;
+                        }
+                    }
+                    finally { Marshal.FreeHGlobal(ptr); }
+                }
+                catch { }
+            }
+            ApplyAccent(hwnd, AccentState.ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0x00000000);
+            st.AccentClearedOnce = true;
+        }
+
+        private static bool IsFullscreenCoveringMonitor(IntPtr h, IntPtr mon, int rectSz, bool isZoomed)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (!GetMonitorInfo(mon, ref mi)) return false;
+
+            int style = Native.GetWindowLong(h, Native.GWL_STYLE);
+            bool hasCaption = (style & Native.WS_CAPTION) == Native.WS_CAPTION;
+            // 带标准标题栏的普通最大化窗口走沉浸式状态栏逻辑，不算全屏独占
+            if (isZoomed && hasCaption) return false;
+
+            if (!Native.GetWindowRect(h, out RECT wr)) return false;
+            RECT vis = wr;
+            DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, out vis, rectSz);
+
+            return vis.Left <= mi.rcMonitor.Left + 2 &&
+                   vis.Right >= mi.rcMonitor.Right - 2 &&
+                   vis.Top <= mi.rcMonitor.Top + 2 &&
+                   vis.Bottom >= mi.rcMonitor.Bottom - 2;
+        }
+
+        /// <summary>
+        /// 桌面透明态（无最大化窗口）的任务栏前景色同步：
+        ///   · 静态/纯色壁纸直接采样壁纸文件在任务栏 BarRect 区域的真实像素（按文件指纹缓存，0 屏幕污染、0 抖动），
+        ///     彻底隔绝普通非最大化窗口、任务栏悬停缩略图、开始菜单/通知气泡及 TileDesk 底部组件导致的 1.6s 误闪烁；
+        ///   · 动态壁纸（Wallpaper Engine / Lively 等挂载在 Progman/WorkerW 下的非 Explorer 大窗）才回退接缝采样，且仅在接缝未被普通窗/浮窗遮挡时经防抖更新。
+        /// </summary>
+        private void SyncDesktopClearContrast(BarState b, long now, bool immediate)
+        {
+            if (now - b.LastLiveWpCheckMs >= 3000 || b.LastLiveWpCheckMs == 0)
+            {
+                b.LastLiveWpCheckMs = now;
+                b.CachedLiveWp = IsLiveWallpaperActive(b.Monitor);
+            }
+
+            if (!b.CachedLiveWp && TrySampleDesktopWallpaperBarStrip(b))
+            {
+                bool firstRef = !b.HasDesktopRef;
+                Buffer.BlockCopy(b.WallpaperBarStrip, 0, b.DesktopRefStrip, 0, b.DesktopRefStrip.Length);
+                b.HasDesktopRef = true;
+                SyncTaskbarForegroundContrast(b, b.WallpaperBarStrip, isDesktopClear: true, immediate: immediate || firstRef);
+                return;
+            }
+
+            if (IsSeamCoveredByNonMaxWindows(b)) return;
+            if (TrySampleSeamStrip(b, b.DesktopRefStrip))
+            {
+                b.HasDesktopRef = true;
+                SyncTaskbarForegroundContrast(b, b.DesktopRefStrip, isDesktopClear: true, immediate: false);
+            }
+        }
+
+        private bool IsLiveWallpaperActive(IntPtr monitor)
+        {
+            try
+            {
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (!GetMonitorInfo(monitor, ref mi)) return false;
+                int minW = (int)((mi.rcMonitor.Right - mi.rcMonitor.Left) * 0.70);
+                int minH = (int)((mi.rcMonitor.Bottom - mi.rcMonitor.Top) * 0.70);
+
+                IntPtr progman = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "Progman", IntPtr.Zero);
+                uint explorerPid = 0;
+                if (progman != IntPtr.Zero) GetWindowThreadProcessId(progman, out explorerPid);
+
+                bool HasForeignChild(IntPtr parent, int depth)
+                {
+                    if (parent == IntPtr.Zero || depth > 2) return false;
+                    IntPtr child = IntPtr.Zero;
+                    for (int i = 0; i < 32; i++)
+                    {
+                        child = FindWindowExW(parent, child, null, IntPtr.Zero);
+                        if (child == IntPtr.Zero) break;
+                        if (!IsWindowVisible(child)) continue;
+
+                        GetWindowThreadProcessId(child, out uint cpid);
+                        if (cpid != 0 && cpid != explorerPid && cpid != selfPid)
+                        {
+                            if (Native.GetWindowRect(child, out RECT r) &&
+                                (r.Right - r.Left) >= minW && (r.Bottom - r.Top) >= minH &&
+                                MonitorFromWindow(child, MONITOR_DEFAULTTONEAREST) == monitor)
+                                return true;
+                        }
+                        if (HasForeignChild(child, depth + 1)) return true;
+                    }
+                    return false;
+                }
+
+                if (HasForeignChild(progman, 0)) return true;
+                IntPtr ww = IntPtr.Zero;
+                for (int i = 0; i < 32; i++)
+                {
+                    ww = FindWindowExW(IntPtr.Zero, ww, "WorkerW", IntPtr.Zero);
+                    if (ww == IntPtr.Zero) break;
+                    if (HasForeignChild(ww, 0)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private bool IsSeamCoveredByNonMaxWindows(BarState b)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (!GetMonitorInfo(b.Monitor, ref mi)) return true;
+            int bw = b.BarRect.Right - b.BarRect.Left;
+            if (bw < 100) return true;
+            int sampleY = b.IsTopBar
+                ? Math.Min(mi.rcMonitor.Bottom - 2, b.BarRect.Bottom + 2)
+                : Math.Max(mi.rcMonitor.Top + 2, b.BarRect.Top - 2);
+
+            int coveredPx = 0;
+            Native.EnumWindows((h, lp) =>
+            {
+                if (!IsWindowVisible(h) || IsIconic(h)) return true;
+                GetWindowThreadProcessId(h, out uint pid);
+                if (pid == selfPid) return true;
+                if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return true;
+                int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                if ((ex & Native.WS_EX_TRANSPARENT) != 0) return true;
+                if ((ex & Native.WS_EX_LAYERED) != 0 &&
+                    GetLayeredWindowAttributes(h, out _, out byte la, out uint lf) &&
+                    (lf & LWA_ALPHA) != 0 && la <= 8) return true;
+
+                var sb = new System.Text.StringBuilder(64);
+                Native.GetClassName(h, sb, sb.Capacity);
+                string cls = sb.ToString();
+                if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
+                    cls == "TileDeskV5LayeredOverlay" || cls == "Progman" || cls == "WorkerW")
+                    return true;
+
+                if (!Native.GetWindowRect(h, out RECT rc)) return true;
+                if (sampleY < rc.Top - 16 || sampleY > rc.Bottom + 16) return true;
+                int l = Math.Max(b.BarRect.Left, rc.Left);
+                int r = Math.Min(b.BarRect.Right, rc.Right);
+                if (r > l) coveredPx += (r - l);
+                return coveredPx < bw / 4;
+            }, IntPtr.Zero);
+
+            return coveredPx >= bw / 4;
+        }
+
+        private static bool TrySampleDesktopWallpaperBarStrip(BarState b)
+        {
+            try
+            {
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (!GetMonitorInfo(b.Monitor, ref mi)) return false;
+                int monW = mi.rcMonitor.Right - mi.rcMonitor.Left;
+                int monH = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
+                if (monW < 100 || monH < 100) return false;
+
+                string regWp = null;
+                try
+                {
+                    using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
+                    regWp = k?.GetValue("WallPaper") as string;
+                }
+                catch { }
+
+                // 纯色桌面模式：直接读取 Control Panel\Colors\Background
+                if (string.IsNullOrWhiteSpace(regWp))
+                {
+                    string bgStr = "0 0 0";
+                    try
+                    {
+                        using var ck = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Control Panel\Colors");
+                        bgStr = ck?.GetValue("Background") as string ?? "0 0 0";
+                    }
+                    catch { }
+                    string solidKey = "SOLID|" + bgStr;
+                    if (b.HasWallpaperBarStrip && string.Equals(b.WallpaperCacheKey, solidKey, StringComparison.Ordinal))
+                        return true;
+
+                    byte r = 0, g = 0, bl = 0;
+                    string[] parts = bgStr.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 3)
+                    {
+                        byte.TryParse(parts[0], out r);
+                        byte.TryParse(parts[1], out g);
+                        byte.TryParse(parts[2], out bl);
+                    }
+                    FillSolidStrip(b.WallpaperBarStrip, r, g, bl);
+                    b.WallpaperCacheKey = solidKey;
+                    b.HasWallpaperBarStrip = true;
+                    return true;
+                }
+
+                string wpPath = Native.GetWallpaperPath();
+                if (string.IsNullOrEmpty(wpPath) || !File.Exists(wpPath))
+                    wpPath = File.Exists(regWp) ? regWp : null;
+                if (string.IsNullOrEmpty(wpPath)) return false;
+
+                var fi = new FileInfo(wpPath);
+                string key = $"{wpPath}|{fi.LastWriteTimeUtc.Ticks}|{fi.Length}|{b.BarRect.Left},{b.BarRect.Top},{b.BarRect.Right},{b.BarRect.Bottom}|{mi.rcMonitor.Left},{mi.rcMonitor.Top},{monW}x{monH}";
+                if (b.HasWallpaperBarStrip && string.Equals(b.WallpaperCacheKey, key, StringComparison.Ordinal))
+                    return true;
+
+                using var fs = new FileStream(wpPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var bmp = new Bitmap(fs);
+                int imgW = bmp.Width, imgH = bmp.Height;
+                if (imgW < 8 || imgH < 8) return false;
+
+                // 按标准 Fill 居中裁剪将显示器坐标系映射回壁纸像素坐标（与屏幕同比例时退化为精确线性映射）
+                double scale = Math.Max((double)monW / imgW, (double)monH / imgH);
+                double drawW = imgW * scale;
+                double drawH = imgH * scale;
+                double offX = (monW - drawW) * 0.5;
+                double offY = (monH - drawH) * 0.5;
+
+                int barH = Math.Max(1, b.BarRect.Bottom - b.BarRect.Top);
+                int[] ys = new int[3];
+                for (int r = 0; r < 3; r++)
+                {
+                    double scrY = (b.BarRect.Top - mi.rcMonitor.Top) + barH * (0.25 + r * 0.25);
+                    ys[r] = Math.Clamp((int)Math.Round((scrY - offY) / scale), 0, imgH - 1);
+                }
+
+                int minY = Math.Min(ys[0], Math.Min(ys[1], ys[2]));
+                int maxY = Math.Max(ys[0], Math.Max(ys[1], ys[2]));
+                int bandH = maxY - minY + 1;
+                var lockRect = new Rectangle(0, minY, imgW, bandH);
+                var bd = bmp.LockBits(lockRect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = bd.Stride;
+                    byte[] band = new byte[stride * bandH];
+                    Marshal.Copy(bd.Scan0, band, 0, band.Length);
+                    int barW = Math.Max(1, b.BarRect.Right - b.BarRect.Left);
+                    for (int z = 0; z < StripZones; z++)
+                    {
+                        double scrX = (b.BarRect.Left - mi.rcMonitor.Left) + (z + 0.5) * barW / StripZones;
+                        int ix = Math.Clamp((int)Math.Round((scrX - offX) / scale), 0, imgW - 1);
+                        int sumR = 0, sumG = 0, sumB = 0;
+                        for (int r = 0; r < 3; r++)
+                        {
+                            int off = (ys[r] - minY) * stride + ix * 4;
+                            sumB += band[off];
+                            sumG += band[off + 1];
+                            sumR += band[off + 2];
+                        }
+                        int o = z * 3;
+                        b.WallpaperBarStrip[o] = (byte)(sumR / 3);
+                        b.WallpaperBarStrip[o + 1] = (byte)(sumG / 3);
+                        b.WallpaperBarStrip[o + 2] = (byte)(sumB / 3);
+                    }
+                }
+                finally { bmp.UnlockBits(bd); }
+
+                b.WallpaperCacheKey = key;
+                b.HasWallpaperBarStrip = true;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static void ApplyAccent(IntPtr hwnd, AccentState state, uint flags, uint abgr)

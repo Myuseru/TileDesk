@@ -127,6 +127,7 @@ namespace TileDesk.TaskbarTap
         private uint opacityPropIdx = uint.MaxValue;
         private string elementThemeTypeName;
         private int appliedThemeMode; // 0=系统默认(Clear), 1=Light(黑字), 2=Dark(白字)
+        private int cachedEnumFormat; // 0=未探测, 1=枚举名("Light"/"Dark"), 2=数值("1"/"2")
         private bool loggedThemeReadback;
         private long lastThemeErrLogMs;
         private Thread watchThread;
@@ -457,13 +458,14 @@ namespace TileDesk.TaskbarTap
             if (themeHandles.Length == 0) return false;
 
             int updated = 0;
+            bool needClearFirst = appliedThemeMode != 0 && appliedThemeMode != mode;
             List<ulong> staleHandles = null;
             for (int i = 0; i < themeHandles.Length; i++)
             {
                 ulong h = themeHandles[i];
                 try
                 {
-                    if (ApplyThemeToSingleNodeOnUiThread(localVts, h, mode, forceClearFirst: mode != 0))
+                    if (ApplyThemeToSingleNodeOnUiThread(localVts, h, mode, forceClearFirst: needClearFirst))
                         updated++;
                 }
                 catch (COMException cex) when ((uint)cex.ErrorCode == 0x80070490)
@@ -524,10 +526,16 @@ namespace TileDesk.TaskbarTap
             string expectedName = mode == 1 ? "Light" : "Dark";
             string numericFallback = mode == 1 ? "1" : "2";
 
+            // 已验证过当前 Win11 Build 的枚举字面量格式后，直接一次 SetProperty，免去 45 次冗余 GetPropertyValuesChain 回读卡顿
+            if (cachedEnumFormat == 1)
+                return TrySetEnumProperty(localVts, h, propIdx, enumType, expectedName);
+            if (cachedEnumFormat == 2)
+                return TrySetEnumProperty(localVts, h, propIdx, enumType, numericFallback);
+
             if (!TrySetEnumProperty(localVts, h, propIdx, enumType, expectedName))
                 return false;
 
-            // 回读真实生效值：若某 Win11 Build 的 CreateInstance 不识别枚举名而静默退回 Default(0)，自动改用整数字符串 "1"/"2" 重试！
+            // 首次回读真实生效值：若某 Win11 Build 的 CreateInstance 不识别枚举名而静默退回 Default(0)，自动改用整数字符串 "1"/"2" 重试并缓存！
             FindPropertyIndexAndTypeOnUiThread(localVts, h, "RequestedTheme", out _, out string readBack);
             bool matched = !string.IsNullOrEmpty(readBack) &&
                 (readBack.IndexOf(expectedName, StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -540,6 +548,7 @@ namespace TileDesk.TaskbarTap
                 bool matched2 = numOk && !string.IsNullOrEmpty(readBack2) &&
                     (readBack2.IndexOf(expectedName, StringComparison.OrdinalIgnoreCase) >= 0 ||
                      string.Equals(readBack2.Trim(), numericFallback, StringComparison.Ordinal));
+                if (matched2) cachedEnumFormat = 2;
                 if (!loggedThemeReadback)
                 {
                     loggedThemeReadback = true;
@@ -547,10 +556,14 @@ namespace TileDesk.TaskbarTap
                 }
                 return matched2;
             }
-            else if (!loggedThemeReadback)
+            else
             {
-                loggedThemeReadback = true;
-                Log($"RequestedTheme 枚举回读验证通过: Type={enumType}, Value={readBack}");
+                cachedEnumFormat = 1;
+                if (!loggedThemeReadback)
+                {
+                    loggedThemeReadback = true;
+                    Log($"RequestedTheme 枚举回读验证通过: Type={enumType}, Value={readBack}");
+                }
             }
             return true;
         }
